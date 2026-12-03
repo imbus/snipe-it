@@ -4,7 +4,6 @@ namespace App\Http\Transformers;
 
 use App\Helpers\Helper;
 use Illuminate\Support\Collection;
-use App\Models\Setting;
 
 class PredefinedFiltersTransformer
 {
@@ -15,7 +14,7 @@ class PredefinedFiltersTransformer
             $array[] = self::transformPredefinedFilter($filter);
         }
 
-        return (new DatatablesTransformer)->transformDatatables($array, $total);
+        return ['rows' => $array, 'total' => $total];
     }
 
     public function transformPredefinedFilter($filter)
@@ -23,8 +22,10 @@ class PredefinedFiltersTransformer
 
         $array = [
             'id' => (int) $filter->id,
-            'name'=> e($filter->name),
-            'filter_data' => json_decode($filter->filter_data),
+            'name' => e($filter->name),
+            'filter_data' => is_array($filter->filter_data)
+                ? $filter->filter_data
+                : json_decode($filter->filter_data),
             'is_public' => (bool) $filter->is_public,
             'object_type' => e($filter->object_type),
             'created_by' => $filter->createdBy ? [
@@ -42,13 +43,13 @@ class PredefinedFiltersTransformer
 
             $groups = [
                 'total' => $permissionGroups->count(),
-                'rows' => []
+                'rows' => [],
             ];
 
             foreach ($permissionGroups as $group) {
                 $groups['rows'][] = [
                     'id' => $group->id,
-                    'name' => $group->name
+                    'name' => $group->name,
                 ];
             }
             $array['groups'] = $groups;
@@ -60,8 +61,9 @@ class PredefinedFiltersTransformer
 
         $permissionsArray['available_actions'] = [
             'update' => $filter->userHasPermission(auth()->user(), 'edit'),
-            'delete' => $filter->userHasPermission(auth()->user(), 'delete')
+            'delete' => $filter->userHasPermission(auth()->user(), 'delete'),
         ];
+
         return $array += $permissionsArray;
     }
 }
