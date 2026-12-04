@@ -29,9 +29,15 @@ class SelectlistTransformer
                 'id' => (int) $select_item->id,
                 'text' => $select_item->use_text ?: $select_item->name,
                 'image' => $select_item->use_image ?: null,
+                'tag_color' => $select_item->tag_color ?: null,
             ];
 
-            if (!empty($select_item->type)) {
+            // Select2 renders the option as un-selectable when set.
+            if (! empty($select_item->use_disabled)) {
+                $item['disabled'] = true;
+            }
+
+            if (! empty($select_item->type)) {
                 $item['type'] = $select_item->type;
             }
 
@@ -45,7 +51,7 @@ class SelectlistTransformer
         // Only prepends on the first page of results, otherwise
         // it would be repeated on each "next page" load.
         if (request()->boolean('includeNull')
-            && !request()->filled('search')
+            && ! request()->filled('search')
             && $select_items->currentPage() === 1
         ) {
             array_unshift($items_array, [
@@ -70,8 +76,3 @@ class SelectlistTransformer
         return $results;
     }
 }
-
-
-
-
-

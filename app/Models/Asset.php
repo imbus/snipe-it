@@ -23,8 +23,8 @@ use App\Models\Traits\Loggable;
 use App\Models\Traits\NormalizesPolymorphicAssignee;
 use App\Models\Traits\Requestable;
 use App\Models\Traits\Searchable;
-use App\Presenters\Presentable;
 use App\Presenters\AssetPresenter;
+use App\Presenters\Presentable;
 use App\Services\FilterService\FilterService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
@@ -224,7 +224,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
         'status_id' => ['required', 'integer', 'exists:status_labels,id'],
         'asset_tag' => ['required', 'min:1', 'max:255', 'unique_undeleted:assets,asset_tag', 'not_array'],
         'name' => ['nullable', 'max:255'],
-        'company_id' => ['nullable', 'integer', 'exists:companies,id'],
+        'company_id' => ['nullable', 'integer', 'exists:companies,id', 'fmcs_company'],
         'warranty_months' => ['nullable', 'numeric', 'digits_between:0,240'],
         'last_checkout' => ['nullable', 'date_format:Y-m-d H:i:s'],
         'last_checkin' => ['nullable', 'date_format:Y-m-d H:i:s'],
@@ -234,7 +234,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
         'location_id' => ['nullable', 'exists:locations,id', 'fmcs_location'],
         'rtd_location_id' => ['nullable', 'exists:locations,id', 'fmcs_location'],
         'purchase_date' => ['nullable', 'date', 'date_format:Y-m-d'],
-        'serial' => ['nullable', 'unique_undeleted:assets,serial'],
+        'serial' => ['nullable', 'unique_undeleted:assets,serial', 'not_array'],
         'purchase_cost' => ['nullable', 'numeric', 'gte:0', 'max:9999999999999'],
         'supplier_id' => ['nullable', 'exists:suppliers,id'],
         'asset_eol_date' => ['nullable', 'date'],
@@ -250,7 +250,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
         'requestable' => ['nullable', 'boolean'],
         'assigned_user' => ['integer', 'nullable', 'exists:users,id,deleted_at,NULL'],
         'assigned_location' => ['integer', 'nullable', 'exists:locations,id,deleted_at,NULL', 'fmcs_location'],
-        'assigned_asset' => ['integer', 'nullable', 'exists:assets,id,deleted_at,NULL']
+        'assigned_asset' => ['integer', 'nullable', 'exists:assets,id,deleted_at,NULL'],
     ];
 
 
@@ -1139,7 +1139,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     {
 
         // This asset is not currently assigned to anyone and is not deleted...
-        if ((!$this->assigned_to) && (!$this->deleted_at)) {
+        if ((! $this->assigned_to) && (! $this->deleted_at)) {
 
             // The asset status is not archived and is deployable
             if (
@@ -1168,9 +1168,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      */
-    public function checkOut($target, $admin = null, $checkout_at = null, $expected_checkin = null, $note = null, $name = null, $location = null)
+    public function checkOut($target, $admin = null, $checkout_at = null, $expected_checkin = null, $note = null, $name = null, $location = null, bool $signInPlace = false)
     {
-        if (!$target) {
+        if (! $target) {
             return false;
         }
         if ($this->is($target)) {
@@ -1214,7 +1214,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
             } else {
                 $checkedOutBy = auth()->user();
             }
-            event(new CheckoutableCheckedOut($this, $target, $checkedOutBy, $note, $originalValues));
+            event(new CheckoutableCheckedOut($this, $target, $checkedOutBy, $note, $originalValues, 1, $signInPlace));
 
             $this->increment('checkout_counter', 1);
 
@@ -1319,7 +1319,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
             $user_name = 'Unassigned';
         }
 
-        return $this->asset_tag . ' - ' . $this->name . ' (' . $user_name . ') ' . ($this->model) ? $this->model->name : '';
+        return $this->asset_tag.' - '.$this->name.' ('.$user_name.') '.($this->model) ? $this->model->name : '';
     }
 
     /**
@@ -1459,15 +1459,15 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      */
     public function assetLoc($iterations = 1, $first_asset = null): ?Location
     {
-        if (!empty($this->assignedType())) {
+        if (! empty($this->assignedType())) {
             if ($this->assignedType() == self::ASSET) {
-                if (!$first_asset) {
+                if (! $first_asset) {
                     $first_asset = $this;
                 }
                 if ($iterations > 10) {
-                    throw new \Exception('Asset assignment Loop for Asset ID: ' . $first_asset->id);
+                    throw new \Exception('Asset assignment Loop for Asset ID: '.$first_asset->id);
                 }
-                $assigned_to = self::find($this->assigned_to); //have to do this this way because otherwise it errors
+                $assigned_to = self::find($this->assigned_to); // have to do this this way because otherwise it errors
                 if ($assigned_to) {
                     return $assigned_to->assetLoc($iterations + 1, $first_asset);
                 } // Recurse until we have a final location
@@ -1482,7 +1482,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                 if (($this->assignedTo) && $this->assignedTo->userLoc) {
                     return $this->assignedTo->userLoc;
                 }
-                //this makes no sense
+
+                // this makes no sense
                 return $this->defaultLoc;
 
             }
@@ -1516,6 +1517,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      */
     public function targetShowRoute()
     {
+        if (empty($this->assignedType())) {
+            return null;
+        }
+
         $route = str_plural($this->assignedType());
         if ($route == 'assets') {
             return 'hardware';
@@ -1714,7 +1719,6 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Return the assets with a warranty expiring within x days
      *
-     * @param  $days
      * @author [A. Gianotto] [<snipe@snipe.net>]
      * @since  [v2.0]
      * @return mixed
@@ -1996,31 +2000,6 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
         return false;
     }
 
-
-    /**
-     * Checks for a category-specific EULA, and if that doesn't exist,
-     * checks for a settings level EULA
-     *
-     * @author [A. Gianotto] [<snipe@snipe.net>]
-     * @since  [v4.0]
-     * @return string | false
-     */
-    public function getEula()
-    {
-
-        if (($this->model) && ($this->model->category)) {
-            if (($this->model->category->eula_text) && ($this->model->category->use_default_eula === 0)) {
-                return Helper::parseEscapedMarkedown($this->model->category->eula_text);
-            } elseif ($this->model->category->use_default_eula === 1) {
-                return Helper::parseEscapedMarkedown(Setting::getSettings()->default_eula_text);
-            } else {
-
-                return false;
-            }
-        }
-
-        return false;
-    }
     public function getComponentCost()
     {
         return (float) $this->components->sum('calculated_purchase_cost');
@@ -2045,40 +2024,40 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     protected function nextAuditDate(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
-            set: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
+            get: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
+            set: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
         );
     }
 
     protected function lastAuditDate(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
-            set: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            get: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            set: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
         );
     }
 
     protected function lastCheckout(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
-            set: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            get: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            set: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
         );
     }
 
     protected function lastCheckin(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
-            set: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            get: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
+            set: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d H:i:s') : null,
         );
     }
 
     protected function assetEolDate(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
-            set: fn($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
+            get: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
+            set: fn ($value) => $value ? Carbon::parse($value)->format('Y-m-d') : null,
         );
     }
 
@@ -2095,8 +2074,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     protected function requestable(): Attribute
     {
         return Attribute::make(
-            get: fn($value) => (int) filter_var($value, FILTER_VALIDATE_BOOLEAN),
-            set: fn($value) => (int) filter_var($value, FILTER_VALIDATE_BOOLEAN),
+            get: fn ($value) => (int) filter_var($value, FILTER_VALIDATE_BOOLEAN),
+            set: fn ($value) => (int) filter_var($value, FILTER_VALIDATE_BOOLEAN),
         );
     }
 
@@ -2185,9 +2164,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for pending assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopePending($query)
@@ -2206,9 +2184,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for searching location
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeAssetsByLocation($query, $location)
@@ -2224,23 +2201,23 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                                 ['assets.assigned_type', '=', User::class],
                             ]
                         )->orWhere(
-                                [
-                                    ['locations.id', '=', $location->id],
-                                    ['assets.assigned_type', '=', Location::class],
-                                ]
-                            )->orWhere(
-                                [
-                                    ['assets.rtd_location_id', '=', $location->id],
-                                    ['assets.assigned_type', '=', self::class],
-                                ]
-                            );
+                            [
+                                ['locations.id', '=', $location->id],
+                                ['assets.assigned_type', '=', Location::class],
+                            ]
+                        )->orWhere(
+                            [
+                                ['assets.rtd_location_id', '=', $location->id],
+                                ['assets.assigned_type', '=', self::class],
+                            ]
+                        );
                     }
                 )->orWhere(
-                        function ($query) use ($location) {
-                            $query->where('assets.rtd_location_id', '=', $location->id);
-                            $query->whereNull('assets.assigned_to');
-                        }
-                    );
+                    function ($query) use ($location) {
+                        $query->where('assets.rtd_location_id', '=', $location->id);
+                        $query->whereNull('assets.assigned_to');
+                    }
+                );
             }
         );
     }
@@ -2249,9 +2226,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for RTD assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeRTD($query)
@@ -2270,9 +2246,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for Undeployable assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeUndeployable($query)
@@ -2290,9 +2265,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for non-Archived assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeNotArchived($query)
@@ -2323,9 +2297,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author A. Gianotto <snipe@snipe.net>
      * @since  v4.6.16
-     * @param  Setting $settings
      *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  Setting  $settings
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeDueForAudit($query, $settings)
@@ -2349,9 +2323,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author A. Gianotto <snipe@snipe.net>
      * @since  v4.6.16
-     * @param  Setting $settings
      *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  Setting  $settings
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeOverdueForAudit($query)
@@ -2371,9 +2345,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author A. Gianotto <snipe@snipe.net>
      * @since  v4.6.16
-     * @param  Setting $settings
      *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  Setting  $settings
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeDueOrOverdueForAudit($query, $settings)
@@ -2384,10 +2358,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                 $query->OverdueForAudit();
             }
         )->orWhere(
-                function ($query) use ($settings) {
-                    $query->DueForAudit($settings);
-                }
-            );
+            function ($query) use ($settings) {
+                $query->DueForAudit($settings);
+            }
+        );
     }
 
 
@@ -2396,8 +2370,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      * and settings.audit_warning_days. It checks to see if assets.expected_checkin is now
      *
      * @author A. Gianotto <snipe@snipe.net>
+     *
      * @since  v6.4.0
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     *
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeDueForCheckin($query, $settings)
@@ -2418,7 +2394,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author A. Gianotto <snipe@snipe.net>
      * @since  v6.4.0
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     *
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOverdueForCheckin($query)
     {
@@ -2433,8 +2410,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      * Query builder scope for Assets that are due for checkin OR overdue
      *
      * @author A. Gianotto <snipe@snipe.net>
+     *
      * @since  v6.4.0
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     *
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeDueOrOverdueForCheckin($query, $settings)
     {
@@ -2443,10 +2422,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                 $query->OverdueForCheckin();
             }
         )->orWhere(
-                function ($query) use ($settings) {
-                    $query->DueForCheckin($settings);
-                }
-            );
+            function ($query) use ($settings) {
+                $query->DueForCheckin($settings);
+            }
+        );
     }
 
 
@@ -2457,9 +2436,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      * has chosen to not display archived assets in their regular lists
      * and views, it will return the correct number.
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeAssetsForShow($query)
@@ -2481,9 +2459,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for Archived assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeArchived($query)
@@ -2501,9 +2478,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for Deployed assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeDeployed($query)
@@ -2514,16 +2490,15 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope for Requestable assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
 
     public function scopeRequestableAssets($query): Builder
     {
         $table = $query->getModel()->getTable();
 
-        return Company::scopeCompanyables($query->where($table . '.requestable', '=', 1))
+        return Company::scopeCompanyables($query->where($table.'.requestable', '=', 1))
             ->whereHas(
                 'assetstatus',
                 function ($query) {
@@ -2542,10 +2517,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      * scopeInModelList
      * Get all assets in the provided listing of model ids
      *
-     * @param $query
-     * @param array $modelIdListing
      *
-     * @return  mixed
+     * @return mixed
+     *
      * @author  Vincent Sposato <vincent.sposato@gmail.com>
      * @version v1.0
      */
@@ -2557,9 +2531,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to get not-yet-accepted assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeNotYetAccepted($query)
     {
@@ -2569,9 +2542,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to get rejected assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeRejected($query)
     {
@@ -2582,9 +2554,8 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to get accepted assets
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeAccepted($query)
     {
@@ -2594,10 +2565,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to search on text for complex Bootstrap Tables API.
      *
-     * @param \Illuminate\Database\Query\Builder $query  Query builder instance
-     * @param text                               $search Search term
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $search  Search term
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeAssignedSearch($query, $search)
     {
@@ -2610,76 +2580,76 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                     ->where('assets.assigned_type', '=', User::class);
             }
         )->leftJoin(
-                'locations as assets_locations',
-                function ($leftJoin) {
-                    $leftJoin->on('assets_locations.id', '=', 'assets.assigned_to')
-                        ->where('assets.assigned_type', '=', Location::class);
-                }
-            )->leftJoin(
-                'assets as assigned_assets',
-                function ($leftJoin) {
-                    $leftJoin->on('assigned_assets.id', '=', 'assets.assigned_to')
-                        ->where('assets.assigned_type', '=', self::class);
-                }
-            )->where(
-                function ($query) use ($search) {
-                    foreach ($search as $search) {
-                        $query->whereHas(
-                            'model',
-                            function ($query) use ($search) {
-                                $query->whereHas(
-                                    'category',
-                                    function ($query) use ($search) {
-                                        $query->where(
-                                            function ($query) use ($search) {
-                                                $query->where('categories.name', 'LIKE', '%' . $search . '%')
-                                                    ->orWhere('models.name', 'LIKE', '%' . $search . '%')
-                                                    ->orWhere('models.model_number', 'LIKE', '%' . $search . '%');
-                                            }
-                                        );
-                                    }
-                                );
-                            }
-                        )->orWhereHas(
-                                'model',
+            'locations as assets_locations',
+            function ($leftJoin) {
+                $leftJoin->on('assets_locations.id', '=', 'assets.assigned_to')
+                    ->where('assets.assigned_type', '=', Location::class);
+            }
+        )->leftJoin(
+            'assets as assigned_assets',
+            function ($leftJoin) {
+                $leftJoin->on('assigned_assets.id', '=', 'assets.assigned_to')
+                    ->where('assets.assigned_type', '=', self::class);
+            }
+        )->where(
+            function ($query) use ($search) {
+                foreach ($search as $search) {
+                    $query->whereHas(
+                        'model',
+                        function ($query) use ($search) {
+                            $query->whereHas(
+                                'category',
                                 function ($query) use ($search) {
-                                    $query->whereHas(
-                                        'manufacturer',
+                                    $query->where(
                                         function ($query) use ($search) {
-                                            $query->where(
-                                                function ($query) use ($search) {
-                                                    $query->where('manufacturers.name', 'LIKE', '%' . $search . '%');
-                                                }
-                                            );
+                                            $query->where('categories.name', 'LIKE', '%'.$search.'%')
+                                                ->orWhere('models.name', 'LIKE', '%'.$search.'%')
+                                                ->orWhere('models.model_number', 'LIKE', '%'.$search.'%');
                                         }
                                     );
                                 }
-                            )->orWhere(
+                            );
+                        }
+                    )->orWhereHas(
+                        'model',
+                        function ($query) use ($search) {
+                            $query->whereHas(
+                                'manufacturer',
                                 function ($query) use ($search) {
-                                    $query->where('assets_users.first_name', 'LIKE', '%' . $search . '%')
-                                        ->orWhere('assets_users.last_name', 'LIKE', '%' . $search . '%')
-                                        ->orWhere('assets_users.username', 'LIKE', '%' . $search . '%')
-                                        ->orWhere('assets_users.jobtitle', 'LIKE', '%' . $search . '%')
-                                        ->orWhereMultipleColumns(
-                                            [
-                                                'assets_users.first_name',
-                                                'assets_users.last_name',
-                                                'assets_users.jobtitle',
-                                            ],
-                                            $search
-                                        )
-                                        ->orWhere('assets_locations.name', 'LIKE', '%' . $search . '%')
-                                        ->orWhere('assigned_assets.name', 'LIKE', '%' . $search . '%');
+                                    $query->where(
+                                        function ($query) use ($search) {
+                                            $query->where('manufacturers.name', 'LIKE', '%'.$search.'%');
+                                        }
+                                    );
                                 }
-                            )->orWhere('assets.name', 'LIKE', '%' . $search . '%')
-                            ->orWhere('assets.asset_tag', 'LIKE', '%' . $search . '%')
-                            ->orWhere('assets.serial', 'LIKE', '%' . $search . '%')
-                            ->orWhere('assets.order_number', 'LIKE', '%' . $search . '%')
-                            ->orWhere('assets.notes', 'LIKE', '%' . $search . '%');
-                    }
-
+                            );
+                        }
+                    )->orWhere(
+                        function ($query) use ($search) {
+                            $query->where('assets_users.first_name', 'LIKE', '%'.$search.'%')
+                                ->orWhere('assets_users.last_name', 'LIKE', '%'.$search.'%')
+                                ->orWhere('assets_users.username', 'LIKE', '%'.$search.'%')
+                                ->orWhere('assets_users.jobtitle', 'LIKE', '%'.$search.'%')
+                                ->orWhereMultipleColumns(
+                                    [
+                                        'assets_users.first_name',
+                                        'assets_users.last_name',
+                                        'assets_users.jobtitle',
+                                    ],
+                                    $search
+                                )
+                                ->orWhere('assets_locations.name', 'LIKE', '%'.$search.'%')
+                                ->orWhere('assigned_assets.name', 'LIKE', '%'.$search.'%');
+                        }
+                    )->orWhere('assets.name', 'LIKE', '%'.$search.'%')
+                        ->orWhere('assets.asset_tag', 'LIKE', '%'.$search.'%')
+                        ->orWhere('assets.serial', 'LIKE', '%'.$search.'%')
+                        ->orWhere('assets.order_number', 'LIKE', '%'.$search.'%')
+                        ->orWhere('assets.notes', 'LIKE', '%'.$search.'%');
                 }
-            )->withTrashed()->whereNull('assets.deleted_at'); //workaround for laravel bug
+
+            }
+        )->withTrashed()->whereNull('assets.deleted_at'); // workaround for laravel bug
     }
 
     /**
@@ -2687,7 +2657,6 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      * @since  [v5.0]
-     * @return string | false
      *
      * @return \Illuminate\Database\Query\Builder Modified query builder
      */
@@ -2700,22 +2669,19 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                     ->where('assets.assigned_type', '=', User::class);
             }
         )->where(
-                function ($query) use ($search) {
-                    $query->whereIn('assets_dept_users.department_id', $search);
+            function ($query) use ($search) {
+                $query->whereIn('assets_dept_users.department_id', $search);
 
-                }
-            )->withTrashed()->whereNull('assets.deleted_at'); //workaround for laravel bug
+            }
+        )->withTrashed()->whereNull('assets.deleted_at'); // workaround for laravel bug
     }
-
-
 
     /**
      * Query builder scope to search on text filters for complex Bootstrap Tables API
      *
-     * @param \Illuminate\Database\Query\Builder $query  Query builder instance
-     * @param text                               $filters JSON array of search keys and terms
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $filters  JSON array of search keys and terms
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function applyLegacyFilters($query, $filter)
     {
@@ -2748,7 +2714,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                             if (is_array($search_val)) {
                                 $query->whereIn($column, $search_val);
                             } else {
-                                $query->where($column, 'LIKE', '%' . $search_val . '%');
+                                $query->where($column, 'LIKE', '%'.$search_val.'%');
                             }
                         });
                     }
@@ -2780,7 +2746,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_filter($search_val, 'is_string');
@@ -2802,7 +2768,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_filter($search_val, 'is_string');
@@ -2823,7 +2789,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings
                                     $ids = array_filter($search_val, 'is_int'); // Get only integers (IDs)
                                     $names = array_diff($search_val, $ids); // Get only strings (names)
@@ -2871,8 +2837,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                                 // Build morph queries for each type
                                 $query->where(function ($query) use ($idsByType) {
                                     foreach ($idsByType as $type => $ids) {
-                                        if (empty($ids))
+                                        if (empty($ids)) {
                                             continue;
+                                        }
                                         if ($type === User::class) {
                                             $query->orWhere(function ($q) use ($ids) {
                                                 $q->where('assigned_type', User::class)
@@ -2919,15 +2886,15 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                                             // Only search specific type if requested
                                             $userCb = function ($uq) use ($search_val) {
                                                 $uq->where(function ($uq2) use ($search_val) {
-                                                    $uq2->where('first_name', 'LIKE', '%' . $search_val . '%')
-                                                        ->orWhere('last_name', 'LIKE', '%' . $search_val . '%');
+                                                    $uq2->where('first_name', 'LIKE', '%'.$search_val.'%')
+                                                        ->orWhere('last_name', 'LIKE', '%'.$search_val.'%');
                                                 });
                                             };
                                             $locationCb = function ($lq) use ($search_val) {
-                                                $lq->where('name', 'LIKE', '%' . $search_val . '%');
+                                                $lq->where('name', 'LIKE', '%'.$search_val.'%');
                                             };
                                             $assetCb = function ($aq) use ($search_val) {
-                                                $aq->where('name', 'LIKE', '%' . $search_val . '%');
+                                                $aq->where('name', 'LIKE', '%'.$search_val.'%');
                                             };
 
                                             if ($requestedType === User::class) {
@@ -2947,8 +2914,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                             }
                         });
                     }
-                    //dump($query->toRawSql());
-    
+                    // dump($query->toRawSql());
 
                     if ($fieldname == 'jobtitle') {
                         $query->where(function ($query) use ($search_val) {
@@ -2966,7 +2932,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                                     [User::class],
                                     function ($query) use ($search_val) {
                                         $query->where(function ($query) use ($search_val) {
-                                            $query->where('users.jobtitle', 'LIKE', '%' . $search_val . '%');
+                                            $query->where('users.jobtitle', 'LIKE', '%'.$search_val.'%');
                                         });
                                     }
                                 );
@@ -2978,7 +2944,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_diff($search_val, $ids);
@@ -3004,7 +2970,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_filter($search_val, 'is_string');
@@ -3028,10 +2994,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
-                                    $ids = array_filter($search_val, fn($val) => is_numeric($val) && (int) $val == $val);
-                                    $names = array_filter($search_val, fn($val) => is_string($val) && trim($val) !== '');
+                                    $ids = array_filter($search_val, fn ($val) => is_numeric($val) && (int) $val == $val);
+                                    $names = array_filter($search_val, fn ($val) => is_string($val) && trim($val) !== '');
 
                                     Asset::whereHasMatchItemArray($query, 'model', $ids, $names, 'models.id', 'models.name');
 
@@ -3057,7 +3023,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                                     $query->whereHas(
                                         'model',
                                         function ($query) use ($search_val) {
-                                            $query->where('models.model_number', 'LIKE', '%' . $search_val . '%');
+                                            $query->where('models.model_number', 'LIKE', '%'.$search_val.'%');
                                         }
                                     );
                                 }
@@ -3069,7 +3035,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_filter($search_val, 'is_string');
@@ -3090,7 +3056,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         $query->where(function ($query) use ($search_val) {
                             if (is_array($search_val)) {
                                 // Check if the array is empty
-                                if (!empty($search_val)) {
+                                if (! empty($search_val)) {
                                     // Separate integers (IDs) and strings (names)
                                     $ids = array_filter($search_val, 'is_int');
                                     $names = array_filter($search_val, 'is_string');
@@ -3150,19 +3116,19 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
                         'created_at_end',
                         'updated_at_start',
                         'updated_at_end',
-                        'jobtitle'
+                        'jobtitle',
                     ];
-                    
-                    if (!in_array($fieldname, $relationalFields)) {
+
+                    if (! in_array($fieldname, $relationalFields)) {
                         $query->where(function ($query) use ($search_val, $fieldname) {
                             if (is_array($search_val)) {
-                                $query->whereIn('assets.' . $fieldname, $search_val);
+                                $query->whereIn('assets.'.$fieldname, $search_val);
                             } else {
-                                if(DB::getDriverName() === "sqlite") {
+                                if (DB::getDriverName() === 'sqlite') {
                                     // SQLite doesn't support REGEXP without an extionsion
-                                    $query->where('assets.' . $fieldname, 'LIKE', '%' . $search_val . '%');
+                                    $query->where('assets.'.$fieldname, 'LIKE', '%'.$search_val.'%');
                                 } else {
-                                    $query->where('assets.' . $fieldname, 'REGEXP', $search_val);
+                                    $query->where('assets.'.$fieldname, 'REGEXP', $search_val);
                                 }
                             }
                         });
@@ -3178,9 +3144,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
             $query->whereHas($relation, function ($query) use ($idColumn, $searchValue) {
                 $query->where($idColumn, $searchValue); // Filter by status label ID
             });
-        } else if (is_string($searchValue)) {
+        } elseif (is_string($searchValue)) {
             $query->whereHas($relation, function ($query) use ($nameColumn, $searchValue) {
-                $query->where($nameColumn, 'LIKE', '%' . $searchValue . '%'); // Filter by status label name
+                $query->where($nameColumn, 'LIKE', '%'.$searchValue.'%'); // Filter by status label name
             });
         }
         return $query;
@@ -3190,10 +3156,10 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     {
         return $query->whereHas($relation, function ($q) use ($ids, $names, $idColumn, $nameColumn) {
             $q->where(function ($sub) use ($ids, $names, $idColumn, $nameColumn) {
-                if (!empty($ids)) {
+                if (! empty($ids)) {
                     $sub->whereIn($idColumn, $ids);
                 }
-                if (!empty($names)) {
+                if (! empty($names)) {
                     $sub->orWhereIn($nameColumn, $names);
                 }
             });
@@ -3212,16 +3178,15 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     private function isLegacyFilterFormat($filters)
     {
         // Snipe-IT filters are simple key/value (not arrays with 'field')
-        return !isset($filters[0]['field']);
+        return ! isset($filters[0]['field']);
     }
 
     /**
      * Query builder scope to order on model
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderModels($query, $order)
     {
@@ -3231,10 +3196,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on model number
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderModelNumber($query, $order)
     {
@@ -3245,10 +3209,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on created_by name
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderByCreatedByName($query, $order)
     {
@@ -3259,10 +3222,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on assigned user
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderAssigned($query, $order)
     {
@@ -3272,10 +3234,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on status
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderStatus($query, $order)
     {
@@ -3285,10 +3246,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on company
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderCompany($query, $order)
     {
@@ -3299,31 +3259,29 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to return results of a category
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeInCategory($query, $category_id)
     {
         return $query->join('models as category_models', 'assets.model_id', '=', 'category_models.id')
             ->join('categories', 'category_models.category_id', '=', 'categories.id')
-            ->whereIn('category_models.category_id', (!is_array($category_id) ? explode(',', $category_id) : $category_id));
-        //->whereIn('category_models.category_id', $category_id);
+            ->whereIn('category_models.category_id', (! is_array($category_id) ? explode(',', $category_id) : $category_id));
+        // ->whereIn('category_models.category_id', $category_id);
     }
 
     /**
      * Query builder scope to return results of a manufacturer
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeByManufacturer($query, $manufacturer_id)
     {
         return $query->join('models', 'assets.model_id', '=', 'models.id')
-            ->join('manufacturers', 'models.manufacturer_id', '=', 'manufacturers.id')->whereIn('models.manufacturer_id', (!is_array($manufacturer_id) ? explode(',', $manufacturer_id) : $manufacturer_id));
+            ->join('manufacturers', 'models.manufacturer_id', '=', 'manufacturers.id')->whereIn('models.manufacturer_id', (! is_array($manufacturer_id) ? explode(',', $manufacturer_id) : $manufacturer_id));
     }
 
 
@@ -3331,10 +3289,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on category
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderCategory($query, $order)
     {
@@ -3347,10 +3304,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on manufacturer
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderManufacturer($query, $order)
     {
@@ -3362,10 +3318,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on location
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderLocation($query, $order)
     {
@@ -3375,10 +3330,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on default
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderRtdLocation($query, $order)
     {
@@ -3389,10 +3343,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on supplier name
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderSupplier($query, $order)
     {
@@ -3402,10 +3355,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to order on supplier name
      *
-     * @param \Illuminate\Database\Query\Builder $query Query builder instance
-     * @param text                               $order Order
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $order  Order
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeOrderByJobTitle($query, $order)
     {
@@ -3415,10 +3367,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to search on location ID
      *
-     * @param \Illuminate\Database\Query\Builder $query  Query builder instance
-     * @param text                               $search Search term
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $search  Search term
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeByLocationId($query, $search)
     {
@@ -3439,10 +3390,9 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to search on depreciation name
      *
-     * @param \Illuminate\Database\Query\Builder $query  Query builder instance
-     * @param text                               $search Search term
-     *
-     * @return \Illuminate\Database\Query\Builder          Modified query builder
+     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
+     * @param  text  $search  Search term
+     * @return \Illuminate\Database\Query\Builder Modified query builder
      */
     public function scopeByDepreciationId($query, $search)
     {
@@ -3619,13 +3569,12 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
     /**
      * Query builder scope to filter by a date range on a given field
      *
-     * @param \Illuminate\Database\Eloquent\Builder $query      Query builder instance
-     * @param string                                $field      Database column name
-     * @param string                                $startKey   Filter array key for start date
-     * @param string                                $endKey     Filter array key for end date
-     * @param array                                 $filter     Filter array
-     *
-     * @return \Illuminate\Database\Eloquent\Builder            Modified query builder
+     * @param  \Illuminate\Database\Eloquent\Builder  $query  Query builder instance
+     * @param  string  $field  Database column name
+     * @param  string  $startKey  Filter array key for start date
+     * @param  string  $endKey  Filter array key for end date
+     * @param  array  $filter  Filter array
+     * @return \Illuminate\Database\Eloquent\Builder Modified query builder
      */
     public function scopeDateRangeFilter($query, $field, $startKey, $endKey, $filters)
     {
@@ -3633,7 +3582,7 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
         $end = null;
 
         foreach ($filters as $filter) {
-            if (!isset($filter['field'], $filter['value'])) {
+            if (! isset($filter['field'], $filter['value'])) {
                 continue;
             }
 
@@ -3646,11 +3595,11 @@ class Asset extends Depreciable implements Checkoutable, HasCustomFields, Import
             }
         }
 
-        if (!empty($start)) {
+        if (! empty($start)) {
             $query->whereDate($field, '>=', $start);
         }
 
-        if (!empty($end)) {
+        if (! empty($end)) {
             $query->whereDate($field, '<=', $end);
         }
 

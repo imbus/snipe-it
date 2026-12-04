@@ -23,7 +23,7 @@ class ActionlogPresenter extends Presenter
             }
 
             // The user was deleted
-            return '<del>'.$user->display_name.'</del> ('.trans('general.deleted').')';
+            return '<del>'.e($user->display_name).'</del> ('.trans('general.deleted').')';
         }
 
         return '';
@@ -37,7 +37,7 @@ class ActionlogPresenter extends Presenter
             }
 
             // The item was deleted
-            return '<del>'.$item->name.'</del> ('.trans('general.deleted').')';
+            return '<del>'.e($item->name).'</del> ('.trans('general.deleted').')';
         }
 
         return '';
@@ -222,7 +222,7 @@ class ActionlogPresenter extends Presenter
         // filename as a link to the download endpoint when one is available.
         if ($this->action_type == 'uploaded') {
             if ($this->filename != '') {
-                return '<a href="' . e($this->uploads_file_url()) . '">' . e($this->filename) . '</a>';
+                return '<a href="'.e($this->uploads_file_url()).'">'.e($this->filename).'</a>';
             }
 
             return '';
@@ -245,7 +245,7 @@ class ActionlogPresenter extends Presenter
                 return $target->present()->nameUrl();
             }
 
-            return '<del>'.$target->display_name.'</del>';
+            return '<del>'.e($target->display_name).'</del>';
         }
 
         return '';

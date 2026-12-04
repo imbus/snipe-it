@@ -85,6 +85,26 @@
     @endforeach
 @endif
 
+@if ($messages = $pull('multi_error_messages'))
+    <x-alert type="warning" :heading="trans('general.notification_error')" html="true" id="multi-error-messages">
+        <ul style="margin:0;padding-left:18px;">
+            @foreach (array_slice($messages, 0, 3) as $message)
+                <li>{{ $message }}</li>
+            @endforeach
+        </ul>
+        @if (count($messages) > 3)
+            <details>
+                <summary>{{ trans('general.show_all') }}</summary>
+                <ul style="margin:0;padding-left:18px;">
+                    @foreach (array_slice($messages, 3) as $message)
+                        <li>{{ $message }}</li>
+                    @endforeach
+                </ul>
+            </details>
+        @endif
+    </x-alert>
+@endif
+
 @if ($bulk = $pull('bulk_asset_errors'))
     <x-alert type="danger" :heading="trans('general.notification_error')" html="true" id="bulk-asset-errors">
         {{ trans('general.notification_bulk_error_hint') }}
