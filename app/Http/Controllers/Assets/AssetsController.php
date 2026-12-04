@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Assets;
 
 use InvalidArgumentException;
+use App\Enums\FileStorage;
 use App\Events\CheckoutableCheckedIn;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
@@ -14,6 +15,8 @@ use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\CheckoutRequest;
 use App\Models\Company;
+use App\Models\CustomFieldDefault;
+use App\Models\CustomFieldset;
 use App\Models\Location;
 use App\Models\PredefinedFilter;
 use App\Models\Setting;
@@ -27,7 +30,6 @@ use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
@@ -45,9 +47,29 @@ use TypeError;
  */
 class AssetsController extends Controller
 {
-    
     protected $qrCodeDimensions = ['height' => 3.5, 'width' => 3.5];
-$companyId = $request->input('company_id');
+
+    protected $barCodeDimensions = ['height' => 2, 'width' => 22];
+
+    public function __construct()
+    {
+        $this->middleware('auth');
+    }
+
+    /**
+     * Returns a view that invokes the ajax tables which actually contains
+     * the content for the assets listing, which is generated in getDatatable.
+     *
+     * @author [A. Gianotto] [<snipe@snipe.net>]
+     *
+     * @see AssetController::getDatatable() method that generates the JSON response
+     * @since [v1.0]
+     */
+    public function index(Request $request): View
+    {
+        $this->authorize('view', Asset::class);
+
+        $companyId = $request->input('company_id');
         $company = is_scalar($companyId) ? Company::find($companyId) : null;
 
         $predefined_filters = PredefinedFilter::where('created_by', auth()->user()->id)
@@ -74,10 +96,7 @@ $companyId = $request->input('company_id');
             ->with('item', new Asset)
             ->with('statuslabel_types', Helper::statusTypeList());
 
-        if ($request->filled('model_id')) {
-            $selected_model = AssetModel::find($request->input('model_id'));
-            $view->with('selected_model', $selected_model);
-        }
+        $view->with($this->customFieldFormData(old('model_id', $request->input('model_id'))));
 
         return $view;
     }
@@ -92,6 +111,34 @@ $companyId = $request->input('company_id');
     public function store(CreateMultipleAssetRequest $request): RedirectResponse
     {
         $this->authorize(Asset::class);
+
+        // The create form accepts assigned_user / assigned_asset /
+        // assigned_location and normally triggers a real checkOut() on every
+        // newly-created asset in the multi-create loop. A role with only
+        // assets.create (and an explicit deny on assets.checkout) would
+        // otherwise land checkout events on the fabricated assets,
+        // bypassing the checkout permission entirely. Rather than reject
+        // the whole request, drop the checkout side and keep the create.
+        // The trailing flash notes the skipped checkout so the actor can
+        // see the partial success without hunting through the audit trail.
+        $requestedCheckout = $request->filled('assigned_user')
+            || $request->filled('assigned_asset')
+            || $request->filled('assigned_location');
+
+        $checkoutSkippedForPermission = $requestedCheckout && ! Gate::allows('checkout', Asset::class);
+        if ($checkoutSkippedForPermission) {
+            // Merge on both the injected FormRequest and the container's
+            // active Request instance so downstream `request()` helper
+            // reads inside the multi-create loop see the cleared values.
+            $clearAssignment = [
+                'assigned_user' => null,
+                'assigned_asset' => null,
+                'assigned_location' => null,
+                'assigned_to' => null,
+            ];
+            $request->merge($clearAssignment);
+            request()->merge($clearAssignment);
+        }
 
         // There are a lot more rules to add here but prevents
         // errors around `asset_tags` not being present below.
@@ -169,40 +216,28 @@ $companyId = $request->input('company_id');
                 }
 
                 if ($request->has('use_cloned_image')) {
-                    $cloned_model_img = Asset::select('image')->find($request->input('clone_image_from_id'));
-                    if ($cloned_model_img) {
-                        $new_image_name = 'clone-'.date('U').'-'.$cloned_model_img->image;
-                        $new_image = 'assets/'.$new_image_name;
-                        Storage::disk('public')->copy('assets/'.$cloned_model_img->image, $new_image);
+                    // Authorize the source first
+                    $cloned = Asset::findOrFail($request->input('clone_image_from_id'));
+                    $this->authorize('clone', $cloned);
+
+                    $source_image = $cloned->image;
+                    if ($source_image) {
+                        $new_image_name = 'clone-'.date('U').'-'.$source_image;
+                        Storage::disk('public')->copy(
+                            FileStorage::Assets->publicPath().$source_image,
+                            FileStorage::Assets->publicPath().$new_image_name,
+                        );
                         $asset->image = $new_image_name;
                     }
 
                 } else {
-                    $asset = $request->handleImages($asset);
+                    $request->handleImages($asset);
                 }
 
                 // Update custom fields in the database.
                 // Validation for these fields is handled through the AssetRequest form request
 
-                if (($model) && ($model->fieldset)) {
-                    foreach ($model->fieldset->fields as $field) {
-                        if ($field->field_encrypted == '1') {
-                            if (Gate::allows('assets.view.encrypted_custom_fields')) {
-                                if (is_array($request->input($field->db_column))) {
-                                    $asset->{$field->db_column} = Crypt::encrypt(implode(', ', $request->input($field->db_column)));
-                                } else {
-                                    $asset->{$field->db_column} = Crypt::encrypt($request->input($field->db_column));
-                                }
-                            }
-                        } else {
-                            if (is_array($request->input($field->db_column))) {
-                                $asset->{$field->db_column} = implode(', ', $request->input($field->db_column));
-                            } else {
-                                $asset->{$field->db_column} = $request->input($field->db_column);
-                            }
-                        }
-                    }
-                }
+                $asset->custom_fill($request, only_present: false);
 
                 // Validate the asset before saving
                 // Note - it can be tempting to instead want to call saveOrFail(), to automatically throw when an object
@@ -268,22 +303,27 @@ $companyId = $request->input('company_id');
         if ($successes) {
             if ($failures) {
                 // some succeeded, some failed
-                return Helper::getRedirectOption($request, $asset->id, 'Assets') // FIXME - not tested
+                $response = Helper::getRedirectOption($request, $asset->id, 'Assets') // FIXME - not tested
                     ->with('success-unescaped', trans_choice('admin/hardware/message.create.multi_success_linked', $successes, ['links' => implode(', ', $successes)]))
                     ->with('warning', trans_choice('admin/hardware/message.create.partial_failure', $failures, ['failures' => implode('; ', $failures)]));
             } else {
                 if (count($successes) == 1) {
                     // the most common case, keeping it so we don't have to make every use of that translation string be trans_choice'ed
                     // and re-translated
-                    return Helper::getRedirectOption($request, $asset->id, 'Assets')
+                    $response = Helper::getRedirectOption($request, $asset->id, 'Assets')
                         ->with('success-unescaped', trans('admin/hardware/message.create.success_linked', ['link' => route('hardware.show', $asset), 'id', 'tag' => e($asset->asset_tag)]));
                 } else {
                     // multi-success
-                    return Helper::getRedirectOption($request, $asset->id, 'Assets')
+                    $response = Helper::getRedirectOption($request, $asset->id, 'Assets')
                         ->with('success-unescaped', trans_choice('admin/hardware/message.create.multi_success_linked', $successes, ['links' => implode(', ', $successes)]));
                 }
             }
 
+            if ($checkoutSkippedForPermission) {
+                $response->with('warning', trans('admin/hardware/message.create.checkout_skipped_no_permission'));
+            }
+
+            return $response;
         }
 
         return redirect()->back()->withInput()->withErrors($asset->getErrors());
@@ -306,6 +346,7 @@ $companyId = $request->input('company_id');
         }
 
         return view('hardware/edit')
+            ->with($this->customFieldFormData(old('model_id', $asset->model_id)))
             ->with('item', $asset)
             ->with('statuslabel_list', Helper::statusLabelList())
             ->with('statuslabel_types', Helper::statusTypeList());
@@ -316,8 +357,6 @@ $companyId = $request->input('company_id');
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $assetId
-     *
      * @since [v1.0]
      *
      * @return View
@@ -327,74 +366,72 @@ $companyId = $request->input('company_id');
         $this->authorize('view', $asset);
         $settings = Setting::getSettings();
 
-        if (isset($asset)) {
-            $audit_log = Actionlog::where('action_type', '=', 'audit')
-                ->where('item_id', '=', $asset->id)
-                ->where('item_type', '=', Asset::class)
-                ->orderBy('created_at', 'DESC')->first();
+        // Eager-load the sync-adapter side rows for the merged display accessor.
+        $asset->loadMissing('externalSources');
 
-            if ($asset->location) {
-                $use_currency = $asset->location->currency;
+        $audit_log = Actionlog::where('action_type', '=', 'audit')
+            ->where('item_id', '=', $asset->id)
+            ->where('item_type', '=', Asset::class)
+            ->orderBy('created_at', 'DESC')->first();
+
+        if ($asset->location) {
+            $use_currency = $asset->location->currency;
+        } else {
+            if ($settings->default_currency != '') {
+                $use_currency = $settings->default_currency;
             } else {
-                if ($settings->default_currency != '') {
-                    $use_currency = $settings->default_currency;
-                } else {
-                    $use_currency = trans('general.currency');
-                }
+                $use_currency = trans('general.currency');
             }
-
-            $qr_code = (object) [
-                'display' => $settings->qr_code == '1',
-                'url' => route('qr_code/common', ['object_type' => 'hardware', 'id' => $asset->id]),
-            ];
-
-            $total_maintenance_cost = $asset->maintenances?->sum('cost');
-            $total_asset_cost = ($asset->assignedAssets()?->AssetsForShow()) ? $asset->assignedAssets()?->AssetsForShow()?->sum('purchase_cost') : 0;
-            $total_license_cost = ($asset->licenses) ? $asset->licenses->sum('purchase_cost') : 0;
-            // accessories.purchase_cost no longer exists; getAccessoryCost()
-            // walks lastOrderDefaults() per attached accessory so the total
-            // reflects each item's last acquisition (with the parent's
-            // default_purchase_cost as fallback).
-            $total_accessory_cost = $asset->getAccessoryCost();
-            $total_component_cost = ($asset->components) ? $asset->components->sum('calculated_purchase_cost') : 0;
-
-            $total_cost_for_asset = $asset->purchase_cost + $total_maintenance_cost + $total_asset_cost + $total_license_cost + $total_accessory_cost + $total_component_cost;
-
-            $audit_custom_field_columns = [];
-            if ($asset->model && $asset->model->fieldset) {
-                $audit_custom_field_columns = $asset->model->fieldset->fields
-                    ->where('display_audit', '1')
-                    ->map(fn ($field) => [
-                        'field' => $field->db_column,
-                        'searchable' => false,
-                        'sortable' => false,
-                        'switchable' => true,
-                        'title' => e($field->name),
-                        'visible' => true,
-                    ])
-                    ->values()
-                    ->all();
-            }
-
-            return view('hardware/view', compact('asset', 'qr_code', 'settings'))
-                ->with('total_maintenance_cost', $total_maintenance_cost)
-                ->with('total_asset_cost', $total_asset_cost)
-                ->with('total_license_cost', $total_license_cost)
-                ->with('total_accessory_cost', $total_accessory_cost)
-                ->with('total_component_cost', $total_component_cost)
-                ->with('total_cost_for_asset', $total_cost_for_asset)
-                ->with('use_currency', $use_currency)
-                ->with('audit_log', $audit_log)
-                ->with('audit_custom_field_columns', $audit_custom_field_columns);
         }
 
-        return redirect()->route('hardware.index')->with('error', trans('admin/hardware/message.does_not_exist'));
+        $qr_code = (object) [
+            'display' => $settings->qr_code == '1',
+            'url' => route('qr_code/common', ['object_type' => 'hardware', 'id' => $asset->id]),
+        ];
+
+        $total_maintenance_cost = $asset->maintenances?->sum('cost');
+        $total_asset_cost = ($asset->assignedAssets()?->AssetsForShow()) ? $asset->assignedAssets()?->AssetsForShow()?->sum('purchase_cost') : 0;
+        $total_license_cost = ($asset->licenses) ? $asset->licenses->sum('purchase_cost') : 0;
+        // accessories.purchase_cost no longer exists. getAccessoryCost()
+        // walks lastOrderDefaults() per attached accessory so the total
+        // reflects each item's last acquisition (with the parent's
+        // default_purchase_cost as fallback).
+        $total_accessory_cost = $asset->getAccessoryCost();
+        $total_component_cost = ($asset->components) ? $asset->components->sum('calculated_purchase_cost') : 0;
+
+        $total_cost_for_asset = $asset->purchase_cost + $total_maintenance_cost + $total_asset_cost + $total_license_cost + $total_accessory_cost + $total_component_cost;
+
+        $audit_custom_field_columns = [];
+        if ($asset->custom_fieldset) {
+            $audit_custom_field_columns = $asset->custom_fieldset->fields
+                ->where('display_audit', '1')
+                ->map(fn ($field) => [
+                    'field' => $field->db_column,
+                    'searchable' => false,
+                    'sortable' => false,
+                    'switchable' => true,
+                    'title' => e($field->name),
+                    'visible' => true,
+                ])
+                ->values()
+                ->all();
+        }
+
+        return view('hardware/view', compact('asset', 'qr_code', 'settings'))
+            ->with('total_maintenance_cost', $total_maintenance_cost)
+            ->with('total_asset_cost', $total_asset_cost)
+            ->with('total_license_cost', $total_license_cost)
+            ->with('total_accessory_cost', $total_accessory_cost)
+            ->with('total_component_cost', $total_component_cost)
+            ->with('total_cost_for_asset', $total_cost_for_asset)
+            ->with('use_currency', $use_currency)
+            ->with('audit_log', $audit_log)
+            ->with('audit_custom_field_columns', $audit_custom_field_columns);
     }
 
     /**
      * Validate and process asset edit form.
      *
-     * @param  int  $assetId
      *
      * @since [v1.0]
      *
@@ -460,7 +497,7 @@ $companyId = $request->input('company_id');
 
         if ($request->filled('image_delete')) {
             try {
-                unlink(public_path().'/uploads/assets/'.basename($asset->image));
+                Storage::disk('public')->delete(FileStorage::Assets->publicPath().basename($asset->image));
                 $asset->image = '';
             } catch (\Exception $e) {
                 Log::info($e);
@@ -490,36 +527,13 @@ $companyId = $request->input('company_id');
 
         $asset->notes = $request->input('notes');
 
-        $asset = $request->handleImages($asset);
+        $request->handleImages($asset);
 
         // Update custom fields in the database.
         // FIXME: No idea why this is returning a Builder error on db_column_name.
         // Need to investigate and fix. Using static method for now.
         $model = AssetModel::find($request->input('model_id'));
-        if (($model) && ($model->fieldset)) {
-            foreach ($model->fieldset->fields as $field) {
-                if ($field->element == 'checkbox' && ! $request->has($field->db_column)) {
-                    $asset->{$field->db_column} = null;
-                }
-                if ($request->has($field->db_column)) {
-                    if ($field->field_encrypted == '1') {
-                        if (Gate::allows('assets.view.encrypted_custom_fields')) {
-                            if (is_array($request->input($field->db_column))) {
-                                $asset->{$field->db_column} = Crypt::encrypt(implode(', ', $request->input($field->db_column)));
-                            } else {
-                                $asset->{$field->db_column} = Crypt::encrypt($request->input($field->db_column));
-                            }
-                        }
-                    } else {
-                        if (is_array($request->input($field->db_column))) {
-                            $asset->{$field->db_column} = implode(', ', $request->input($field->db_column));
-                        } else {
-                            $asset->{$field->db_column} = $request->input($field->db_column);
-                        }
-                    }
-                }
-            }
-        }
+        $asset->custom_fill($request, only_present: false);
         session()->put([
             'redirect_option' => $request->input('redirect_option'),
             'checkout_to_type' => $request->input('checkout_to_type'),
@@ -546,22 +560,13 @@ $companyId = $request->input('company_id');
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $assetId
-     *
      * @since [v1.0]
      */
     public function destroy(Request $request, Asset $asset): RedirectResponse
     {
         $this->authorize('delete', $asset);
         if ($asset->assignedTo) {
-
-            $target = $asset->assignedTo;
-            $checkin_at = date('Y-m-d H:i:s');
-            $originalValues = $asset->getRawOriginal();
-            event(new CheckoutableCheckedIn($asset, $target, auth()->user(), 'Checkin on delete', $checkin_at, $originalValues));
-            DB::table('assets')
-                ->where('id', $asset->id)
-                ->update(['assigned_to' => null, 'assigned_type' => null]);
+            $asset->checkIn(auth()->user(), 'Checkin on delete');
         }
 
         // Note: the image file is deliberately preserved across this
@@ -626,8 +631,6 @@ $companyId = $request->input('company_id');
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $assetId
-     *
      * @since [v1.0]
      */
     public function getQrCode(Asset $asset): Response|BinaryFileResponse|string|bool
@@ -638,20 +641,24 @@ $companyId = $request->input('company_id');
 
             if ($asset) {
                 $size = Helper::barcodeDimensions($settings->label2_2d_type);
-                $qr_file = public_path().'/uploads/barcodes/qr-'.str_slug($asset->asset_tag).'-'.str_slug($asset->id).'.png';
+                $qr_key = FileStorage::Barcodes->publicPath().'qr-'.str_slug($asset->asset_tag).'-'.str_slug($asset->id).'.png';
 
                 if (isset($asset->id, $asset->asset_tag)) {
-                    if (file_exists($qr_file)) {
-                        $header = ['Content-type' => 'image/png'];
-
-                        return response()->file($qr_file, $header);
-                    } else {
+                    if (! Storage::disk('public')->exists($qr_key)) {
                         $barcode = new Barcode;
                         $barcode_obj = $barcode->getBarcodeObj($settings->label2_2d_type, route('hardware.show', $asset->id), $size['height'], $size['width'], 'black', [-2, -2, -2, -2]);
-                        file_put_contents($qr_file, $barcode_obj->getPngData());
-
-                        return response($barcode_obj->getPngData())->header('Content-type', 'image/png');
+                        Storage::disk('public')->put($qr_key, $barcode_obj->getPngData());
                     }
+
+                    // Buffered rather than StreamedResponse or a redirect
+                    // to the storage URL. StreamedResponse was truncating
+                    // bodies on S3, and a 302 to the storage URL leaves
+                    // Safari with a text/html 302 body on the img fetch
+                    // which it refuses to render as an image. QR PNGs
+                    // are a few KB, in-memory is fine.
+                    return response(Storage::disk('public')->get($qr_key), 200, [
+                        'Content-type' => 'image/png',
+                    ]);
                 }
             }
 
@@ -684,29 +691,29 @@ $companyId = $request->input('company_id');
             // tags.
             $this->authorize('view', $asset);
 
-            $barcode_file = public_path().'/uploads/barcodes/'.str_slug($settings->label2_1d_type).'-'.str_slug($asset->asset_tag).'.png';
+            $barcode_key = FileStorage::Barcodes->publicPath().str_slug($settings->label2_1d_type).'-'.str_slug($asset->asset_tag).'.png';
 
             if (isset($asset->id, $asset->asset_tag)) {
-                if (file_exists($barcode_file)) {
-                    $header = ['Content-type' => 'image/png'];
-
-                    return response()->file($barcode_file, $header);
-                } else {
+                if (! Storage::disk('public')->exists($barcode_key)) {
                     // Calculate barcode width in pixel based on label width (inch)
                     $barcode_width = ($settings->labels_width - $settings->labels_display_sgutter) * 200.000000000001;
 
                     $barcode = new Barcode;
                     try {
                         $barcode_obj = $barcode->getBarcodeObj($settings->label2_1d_type, $asset->asset_tag, ($barcode_width < 300 ? $barcode_width : 300), 50);
-                        file_put_contents($barcode_file, $barcode_obj->getPngData());
-
-                        return response($barcode_obj->getPngData())->header('Content-type', 'image/png');
+                        Storage::disk('public')->put($barcode_key, $barcode_obj->getPngData());
                     } catch (\Exception|TypeError $e) {
                         Log::debug('The barcode format is invalid.');
 
-                        return response(file_get_contents(public_path('uploads/barcodes/invalid_barcode.gif')))->header('Content-type', 'image/gif');
+                        return response(Storage::disk('public')->get(FileStorage::Barcodes->publicPath().'invalid_barcode.gif'))->header('Content-type', 'image/gif');
                     }
                 }
+
+                // Buffered rather than StreamedResponse or a redirect.
+                // See getQrCode() for the Safari-img-tag context.
+                return response(Storage::disk('public')->get($barcode_key), 200, [
+                    'Content-type' => 'image/png',
+                ]);
             }
         }
 
@@ -742,15 +749,11 @@ $companyId = $request->input('company_id');
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $assetId
-     *
      * @since [v1.0]
-     *
-     * @return View
      */
-    public function getClone(Asset $asset)
+    public function getClone(Asset $asset): View
     {
-        $this->authorize('create', Asset::class);
+        $this->authorize('clone', $asset);
         $cloned = clone $asset;
         $cloned_model = $asset;
         $cloned->id = null;
@@ -760,6 +763,7 @@ $companyId = $request->input('company_id');
         $cloned->deleted_at = '';
 
         return view('hardware/edit')
+            ->with($this->customFieldFormData(old('model_id', $asset->model_id)))
             ->with('statuslabel_list', Helper::statusLabelList())
             ->with('statuslabel_types', Helper::statusTypeList())
             ->with('cloned_model', $cloned_model)
@@ -785,7 +789,7 @@ $companyId = $request->input('company_id');
     public function getRestore($assetId = null)
     {
         if ($asset = Asset::withTrashed()->find($assetId)) {
-            $this->authorize('delete', $asset);
+            $this->authorize('restore', $asset);
 
             if ($asset->deleted_at == '') {
                 return redirect()->back()->with('error', trans('general.not_deleted', ['item_type' => trans('general.asset')]));
@@ -812,7 +816,7 @@ $companyId = $request->input('company_id');
     {
         $this->authorize('audit', Asset::class);
         $settings = Setting::getSettings();
-        $dt = Carbon::now()->addMonths($settings->audit_interval)->toDateString();
+        $dt = Carbon::now()->addMonths((int) $settings->audit_interval)->toDateString();
 
         return view('hardware/quickscan')->with('next_audit_date', $dt);
     }
@@ -848,9 +852,6 @@ $companyId = $request->input('company_id');
         $this->authorize('audit', $asset);
         $settings = Setting::getSettings();
 
-        // Invoke the validation to see if the audit will complete successfully
-        $asset->setRules($asset->getRules() + $asset->customFieldValidationRules());
-
         if ($asset->isInvalid()) {
             return redirect()->route('hardware.edit', $asset)->withErrors($asset->getErrors());
         }
@@ -884,31 +885,7 @@ $companyId = $request->input('company_id');
             $asset->location_id = $request->input('location_id');
         }
 
-        // Update custom fields in the database
-        if (($asset->model) && ($asset->model->fieldset)) {
-            foreach ($asset->model->fieldset->fields as $field) {
-                if (($field->display_audit == '1') && ($request->has($field->db_column))) {
-                    if ($field->field_encrypted == '1') {
-                        if (Gate::allows('assets.view.encrypted_custom_fields')) {
-                            if (is_array($request->input($field->db_column))) {
-                                $asset->{$field->db_column} = Crypt::encrypt(implode(', ', $request->input($field->db_column)));
-                            } else {
-                                $asset->{$field->db_column} = Crypt::encrypt($request->input($field->db_column));
-                            }
-                        }
-                    } else {
-                        if (is_array($request->input($field->db_column))) {
-                            $asset->{$field->db_column} = implode(', ', $request->input($field->db_column));
-                        } else {
-                            $asset->{$field->db_column} = $request->input($field->db_column);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Invoke the validation to see if the audit will complete successfully
-        $asset->setRules($asset->getRules() + $asset->customFieldValidationRules());
+        $asset->custom_fill($request, false, 'display_audit');
 
         // Validate the rest of the data before we turn off the event dispatcher
         if ($asset->isInvalid()) {
@@ -940,9 +917,9 @@ $companyId = $request->input('company_id');
         if ($asset->isValid() && $asset->save()) {
 
             $file_name = null;
-            // Create the image (if one was chosen.)
-            if ($request->hasFile('image')) {
-                $file_name = $request->handleFile('private_uploads/audits/', 'audit-'.$asset->id, $request->file('image'));
+            // Field name changed from `image` to the `file[]` shape UploadFileRequest actually validates.
+            if ($request->hasFile('file.0')) {
+                $file_name = $request->handleFile(FileStorage::Audits->privateStorageKey(), 'audit-'.$asset->id, $request->file('file.0'));
             }
 
             $asset->logAudit($request->input('note'), $request->input('location_id'), $file_name, $originalValues);
@@ -953,26 +930,112 @@ $companyId = $request->input('company_id');
         return redirect()->back()->withInput()->withErrors($asset->getErrors());
     }
 
-    public function getRequestedIndex($user_id = null)
+    public function getRequestedIndex()
     {
-        $this->authorize('index', Asset::class);
+        $this->authorize('canCheckoutAtLeastOneItemType');
 
-        $requestedItems = CheckoutRequest::with('user', 'requestedItem')->whereNull('canceled_at');
+        return view('hardware/requested');
+    }
 
-        if ($user_id) {
-            $requestedItems->where('user_id', $user_id);
+    /**
+     * Bulk-cancel companion to the /requests admin page. Takes an
+     * ids[] payload of CheckoutRequest primary keys, cancels each open
+     * request the caller has FMCS access to, and flashes a summary.
+     *
+     * Idempotent: rows that are already canceled, rows the caller
+     * cannot see under FMCS, and rows whose requestable has been
+     * deleted all silently skip rather than error out - this endpoint
+     * is invoked from a checkbox selection where any subset can be
+     * stale between "load table" and "click Go".
+     */
+    public function bulkCancelRequests(Request $request): RedirectResponse
+    {
+        // Endpoint-level gate uses the shared canCheckoutAtLeastOneItemType
+        // check (same as the /requests page + API endpoint + nav
+        // link) so an accessories-only admin can access this
+        // handler for their in-scope rows. Per-row checkout-perm
+        // filtering below narrows to just the types they can act on.
+        $this->authorize('canCheckoutAtLeastOneItemType');
+
+        $ids = $request->input('ids', []);
+        if (! is_array($ids) || empty($ids)) {
+            return redirect()->route('requests.index')
+                ->with('error', trans('general.bulk.delete.nothing_selected', [
+                    'object_type' => trans('admin/hardware/general.requested'),
+                ]));
         }
 
-        $requestedItems = $requestedItems->orderBy('created_at', 'desc')->get();
+        $requests = CheckoutRequest::with('requestedItem', 'user')
+            ->whereIn('id', $ids)
+            ->whereNull('canceled_at')
+            ->get();
 
-        if (Company::isFullMultipleCompanySupportEnabled() && ! auth()->user()->isSuperUser()) {
-            $requestedItems = $requestedItems->filter(
-                fn (CheckoutRequest $request) => $request->requestable
-                    && Company::isCurrentUserHasAccess($request->requestable)
-            )->values();
+        $user = auth()->user();
+        $canceled = 0;
+        foreach ($requests as $checkoutRequest) {
+            $requestable = $checkoutRequest->itemRequested();
+
+            if (! $requestable) {
+                continue;
+            }
+
+            if (! Company::isCurrentUserHasAccess($requestable)) {
+                continue;
+            }
+
+            // For AssetModel-parent requests, Company::isCurrentUserHasAccess
+            // short-circuits to true because AssetModel has no
+            // company_id column. Fall back to the requesting user's
+            // tenant visibility.
+            if ($checkoutRequest->requestable_type === AssetModel::class
+                && (! $checkoutRequest->user || ! Company::isCurrentUserHasAccess($checkoutRequest->user))
+            ) {
+                continue;
+            }
+
+            // Per-row checkout-permission filter. A hand-crafted
+            // POST from an accessories-only admin bundling asset
+            // request ids must not slip through the endpoint-level
+            // "checkout ANY" gate. Mirrors the per-row filter on
+            // Api\CheckoutRequest::index, with AssetModel riding
+            // on Asset checkout the same way.
+            $permissionType = $checkoutRequest->requestable_type === AssetModel::class
+                ? Asset::class
+                : $checkoutRequest->requestable_type;
+            if (! $user->isSuperUser() && ! $user->can('checkout', $permissionType)) {
+                continue;
+            }
+
+            // cancelRequest returns the affected row count. Only tally
+            // rows that this call actually flipped so the flash message
+            // reflects what really happened (not just what was asked).
+            $affected = $requestable->cancelRequest($checkoutRequest->user_id);
+            if ($affected > 0) {
+                $canceled += $affected;
+            }
         }
 
-        return view('hardware/requested', compact('requestedItems'));
+        if ($canceled === 0) {
+            return redirect()->route('requests.index')
+                ->with('warning', trans('admin/hardware/message.requests.no_active'));
+        }
+
+        return redirect()->route('requests.index')
+            ->with('success', trans('admin/hardware/message.requests.canceled'));
+    }
+
+    /** @return array{selected_model: ?AssetModel, fieldset: ?CustomFieldset, defaultValues: array<string, mixed>} */
+    protected function customFieldFormData(mixed $modelId): array
+    {
+        $model = is_numeric($modelId)
+            ? AssetModel::withTrashed()->with('defaultValues')->find((int) $modelId)
+            : null;
+
+        return [
+            'selected_model' => $model,
+            'fieldset' => CustomFieldset::with('fields')->find($model?->fieldset_id),
+            'defaultValues' => CustomFieldDefault::valuesFor($model),
+        ];
     }
 }
 

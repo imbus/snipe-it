@@ -23,6 +23,9 @@ use Illuminate\Support\Facades\Log;
  * and having this as a more instance-oriented class will be a step in the right direction.
  ***********************************************/
 
+/**
+ * @mixin IdeHelperLdap
+ */
 class Ldap extends Model
 {
     public static function ignoreCertificates(bool $ignore_cert = true)
@@ -73,8 +76,8 @@ class Ldap extends Model
         self::ignoreCertificates((bool) $ldap_server_cert_ignore);
 
         // If the user specifies where CA Certs are, make sure to use them
-        if (env('LDAPTLS_CACERT')) {
-            putenv('LDAPTLS_CACERT='.env('LDAPTLS_CACERT'));
+        if (config('app.ldap_tls_cacert')) {
+            putenv('LDAPTLS_CACERT='.config('app.ldap_tls_cacert'));
         }
         // You _were_ allowed to do this *after* the ldap_connect() in some versions of PHP, but it's not how they want
         // you to anymore, and it seems to not work at all in later PHP versions.
@@ -146,7 +149,7 @@ class Ldap extends Model
             if (! $userDn) {
                 throw new Exception('No user DN found');
             }
-            \Log::debug("FOUND DN IS: $userDn");
+            \Log::channel('ldap')->debug("FOUND DN IS: $userDn");
             // The temptation now is to do ldap_unbind on the $admin_conn, but that gets handled in the 'finally' below.
             // I don't know if that means a separate 'connection' is maintained to the LDAP server or not, and would
             // definitely prefer to not do that if we can avoid it. But I don't know enough about the LDAP protocol to
@@ -161,7 +164,7 @@ class Ldap extends Model
 
             return array_change_key_case($user);
         } catch (Exception $e) {
-            \Log::debug('Exception on fast find-and-bind: '.$e->getMessage());
+            \Log::channel('ldap')->debug('Exception on fast find-and-bind: '.$e->getMessage());
             if ($slow_failure) {
                 sleep($slow_failure);
             }
@@ -215,22 +218,22 @@ class Ldap extends Model
         $filter = Setting::getSettings()->ldap_filter; // FIXME - this *does* respect the ldap filter, but I believe that AdLdap2 did *not*.
         $filterQuery = "({$filter}({$filterQuery}))";
 
-        Log::debug('Filter query: '.$filterQuery);
+        Log::channel('ldap')->debug('Filter query: '.$filterQuery);
 
         // only try this if we have an Admin username set; otherwise use the 'legacy' method
         if (($settings->ldap_uname) && ($baseDn)) {
             // in the fallowing call, we pick a slow-failure of 0 because we might need to fall through to 'legacy'
             $fast_bind = self::findAndBindMultiOU($baseDn, $filterQuery, $password, 0);
             if ($fast_bind) {
-                \Log::debug('Fast bind worked');
+                \Log::channel('ldap')->debug('Fast bind worked');
 
                 return $fast_bind;
             }
-            \Log::debug('Fast bind failed; falling through to legacy bind');
+            \Log::channel('ldap')->debug('Fast bind failed; falling through to legacy bind');
         }
 
         if (! $ldapbind = @ldap_bind($connection, $userDn, $password)) {
-            Log::debug("Status of binding user: $userDn to directory: (directly!) ".($ldapbind ? 'success' : 'FAILURE'));
+            Log::channel('ldap')->debug("Status of binding user: $userDn to directory: (directly!) ".($ldapbind ? 'success' : 'FAILURE'));
             // replicate the old bad-decryption-key detection behavior here
             try {
                 Crypt::decrypt(Setting::getSettings()->ldap_pword);
@@ -258,43 +261,112 @@ class Ldap extends Model
     }
 
     /**
-     * Binds/authenticates an admin to LDAP for LDAP searching/syncing.
-     * Here we also return a better error if the app key is donked.
+     * Returns true when the given config source (Setting model, live
+     * Livewire component state, whatever) matches the auto-detect
+     * condition that routes bindAdminToLdap through SASL EXTERNAL:
+     * client cert + key are populated AND both bind DN and bind
+     * password are blank AND the current PHP build has SASL support.
      *
-     * @author [A. Gianotto] [<snipe@snipe.net>]
+     * Runtime, LDAP troubleshooter, and LDAP Livewire wizard all
+     * evaluate the same.
+     */
+    public static function shouldUseSaslExternal(object $config): bool
+    {
+        return self::saslExternalAvailable()
+            && ! empty($config->ldap_client_tls_cert)
+            && ! empty($config->ldap_client_tls_key)
+            && empty($config->ldap_uname)
+            && empty($config->ldap_pword);
+    }
+
+    /**
+     * True when the current PHP build was compiled with SASL support and
+     * ldap_sasl_bind() is callable. Wizard uses this to warn admins whose
+     * config would otherwise trigger SASL EXTERNAL but whose runtime
+     * cannot execute the bind.
+     *
+     * The optional test override is a seam for phpunit. The LdapTest
+     * suite mocks ldap_sasl_bind() at the namespace level to exercise
+     * the SASL branch on a CI PHP that was built without SASL, and
+     * function_exists() sits behind a language construct that php-mock
+     * can't reliably intercept. Test setUp calls setSaslExternalOverride(true)
+     * to force the check, tearDown resets to null.
+     */
+    public static function saslExternalAvailable(): bool
+    {
+        return self::$saslExternalOverride ?? function_exists('ldap_sasl_bind');
+    }
+
+    /**
+     * Test seam. Real callers never touch this. LdapTest uses it to
+     * force saslExternalAvailable() true/false regardless of what the
+     * CI PHP build actually supports. Pass null to reset.
+     */
+    public static function setSaslExternalOverride(?bool $available): void
+    {
+        self::$saslExternalOverride = $available;
+    }
+
+    private static ?bool $saslExternalOverride = null;
+
+    /**
+     * Binds/authenticates an admin to LDAP for LDAP searching/syncing.
+     * Modifies state on the passed-in $connection. Throws on any bind
+     * failure with a decoded message (including a friendlier "app key
+     * changed" message for the encrypted-password decrypt path).
+     * Callers wrap in try/catch and rely on the exception, not a
+     * return value.
+     *
+     * @throws Exception on any bind failure
      *
      * @since  [v3.0]
      *
-     * @param  bool|false  $user
-     * @return bool true    if the username and/or password provided are valid
-     *              false   if the username and/or password provided are invalid
+     * @author [A. Gianotto] [<snipe@snipe.net>]
      */
-    public static function bindAdminToLdap($connection)
+    public static function bindAdminToLdap($connection): void
     {
-        $ldap_username = Setting::getSettings()->ldap_uname;
+        $settings = Setting::getSettings();
 
-        if ($ldap_username) {
+        $ldap_username = $settings->ldap_uname;
+
+        if (self::shouldUseSaslExternal($settings)) {
+            if (! @ldap_sasl_bind($connection, null, null, 'EXTERNAL')) {
+                throw new Exception('Could not bind to LDAP via SASL EXTERNAL: '.self::bindError($connection));
+            }
+        } elseif ($ldap_username) {
             // Lets return some nicer messages for users who donked their app key, and disable LDAP
             try {
-                $ldap_pass = Crypt::decrypt(Setting::getSettings()->ldap_pword);
+                $ldap_pass = Crypt::decrypt($settings->ldap_pword);
             } catch (Exception $e) {
                 throw new Exception('Your app key has changed! Could not decrypt LDAP password using your current app key, so LDAP authentication has been disabled. Login with a local account, update the LDAP password and re-enable it in Admin > Settings.');
             }
 
-            if (! $ldapbind = @ldap_bind($connection, $ldap_username, $ldap_pass)) {
-                throw new Exception('Could not bind to LDAP: '.ldap_error($connection));
+            if (! @ldap_bind($connection, $ldap_username, $ldap_pass)) {
+                throw new Exception('Could not bind to LDAP: '.self::bindError($connection));
             }
-            // TODO - this just "falls off the end" but the function states that it should return true or false
-            // unfortunately, one of the use cases for this function is wrong and *needs* for that failure mode to fire
-            // so I don't want to fix this right now.
-            // this method MODIFIES STATE on the passed-in $connection and just returns true or false (or, in this case, undefined)
-            // at the next refactor, this should be appropriately modified to be more consistent.
         } else {
             // LDAP should also work with anonymous bind (no dn, no password available)
-            if (! $ldapbind = @ldap_bind($connection)) {
-                throw new Exception('Could not bind to LDAP: '.ldap_error($connection));
+            if (! @ldap_bind($connection)) {
+                throw new Exception('Could not bind to LDAP: '.self::bindError($connection));
             }
         }
+    }
+
+    /**
+     * Return "<ldap_error message> (<diagnostic message>)" for a failed
+     * operation on the given LDAP connection, or just the ldap_error
+     * message when no diagnostic is available. Servers often put the
+     * real cause (bad DN, missing client cert, expired password, etc.)
+     * in LDAP_OPT_DIAGNOSTIC_MESSAGE while ldap_error stays at the
+     * generic "Invalid credentials", so surfacing both is the difference
+     * between "credentials rejected" and knowing WHY they were rejected.
+     */
+    public static function bindError($connection): string
+    {
+        $diag = '';
+        @ldap_get_option($connection, LDAP_OPT_DIAGNOSTIC_MESSAGE, $diag);
+
+        return ldap_error($connection).($diag !== '' ? ' ('.$diag.')' : '');
     }
 
     /**
@@ -514,7 +586,7 @@ class Ldap extends Model
         $user->notes = 'Imported on first login from LDAP';
 
         if (! $user->save()) {
-            Log::debug('Could not create user.'.$user->getErrors());
+            Log::channel('ldap')->debug('Could not create user.'.$user->getErrors());
             throw new Exception('Could not create user: '.$user->getErrors());
         }
 
@@ -577,7 +649,7 @@ class Ldap extends Model
             $ldap_controls = [['oid' => LDAP_CONTROL_PAGEDRESULTS, 'iscritical' => false, 'value' => ['size' => $count == -1 || $count > $page_size ? $page_size : $count, 'cookie' => $cookie]]];
             // }
             $search_results = ldap_search($ldapconn, $base_dn, $filter, $attributes, 0, /* $page_size */ -1, -1, LDAP_DEREF_NEVER, $ldap_controls); // TODO - I hate the @, and I hate that we get a full page even if we ask for 10 records. Can we use an ldap_control?
-            Log::debug('LDAP search executed successfully.');
+            Log::channel('ldap')->debug('LDAP search executed successfully.');
             if (! $search_results) {
                 return redirect()->route('users.index')->with('error', trans('admin/users/message.error.ldap_could_not_search').ldap_error($ldapconn)); // TODO this is never called in any routed context - only from the Artisan command. So this redirect will never work.
             }
@@ -591,23 +663,23 @@ class Ldap extends Model
             if (isset($controls[LDAP_CONTROL_PAGEDRESULTS]['value']['cookie'])) {
                 // You need to pass the cookie from the last call to the next one
                 $cookie = $controls[LDAP_CONTROL_PAGEDRESULTS]['value']['cookie'];
-                Log::debug('okay, at least one more page to go!!!');
+                Log::channel('ldap')->debug('PAGED RESULTS: At least one more page to go');
             } else {
-                Log::debug("okay, we're out of pages - no cookie (or empty cookie) was passed");
+                // Empty cookie means last page
+                Log::channel('ldap')->debug('PAGED RESULTS: Out of pages - no cookie (or empty cookie) was passed');
                 $cookie = '';
             }
-            // Empty cookie means last page
 
             // Get results from page
             $results = ldap_get_entries($ldapconn, $search_results);
             if (! $results) {
-                return redirect()->route('users.index')->with('error', trans('admin/users/message.error.ldap_could_not_get_entries').ldap_error($ldapconn)); // TODO this is never called in any routed context - only from the Artisan command. So this redirect will never work.
+                throw new Exception(trans('admin/users/message.error.ldap_could_not_get_entries') . ldap_error($ldapconn));
             }
 
             // Add results to result set
             $global_count += $results['count'];
             $result_set = array_merge($result_set, $results);
-            Log::debug("Total count is: $global_count");
+            Log::channel('ldap')->debug("Total count is: $global_count");
 
         } while ($cookie !== null && $cookie != '' && ($count == -1 || $global_count < $count)); // some servers don't even have pagination, and some will give you more results than you asked for, so just see if you have enough.
 

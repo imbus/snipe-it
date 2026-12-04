@@ -3,7 +3,7 @@
 return [
     'does_not_exist' => 'Firma yok.',
     'deleted' => 'Firmayı Sil',
-    'assoc_users' => 'Bu firma şu anda en az bir model ile ilişkili ve silinemez. Lütfen ilişkili modelden bu firmayı kaldırarak tekrar deneyin. ',
+    'assoc_users' => 'This company is currently associated with at least one other item (location, user, license, asset, etc.) in Snipe-IT and cannot be deleted. Please update your models to no longer reference this company and try again. ',
     'create' => [
         'error' => 'Firma oluşturulamadı, lütfen tekrar deneyin.',
         'success' => 'Firma başarıyla oluşturuldu.',
@@ -16,7 +16,8 @@ return [
         'confirm' => 'Bu firmayı silmek istediğinize emin misiniz?',
         'error' => 'Firmayı silerken bir sorun oluştu. Lütfen yeniden deneyin.',
         'success' => 'Firma başarıyla silindi.',
-        'bulk_success' => 'Company deleted successfully.|:count companies were deleted successfully.',
-        'partial_success' => 'Company deleted successfully. See additional information below. | :count companies were deleted successfully. See additional information below.',
+        'bulk_success' => 'Şirket başarıyla silindi.|:count şirket başarıyla silindi.',
+        'partial_success' => 'Şirket başarıyla silindi. Aşağıda ek bilgiler verilmiştir.|:count şirket başarıyla silindi. Aşağıda ek bilgiler verilmiştir.',
     ],
+    'webhook_fields_require_superuser' => 'Webhook configuration fields (:fields) can only be modified by a superuser.',
 ];

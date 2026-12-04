@@ -121,7 +121,7 @@
                         />
 
                         @if ($snipeSettings->full_multiple_companies_support == '1' && $snipeSettings->scope_locations_fmcs == '1')
-                            @cannot('superadmin')
+                            @cannot('superuser')
                                 <div class="col-md-8 col-md-offset-3">
                                     <x-form.help name="location_id_fmcs" icon="tip">{{ trans('general.fmcs_location_select_note') }}</x-form.help>
                                 </div>
@@ -160,7 +160,7 @@
                             <x-slot:input>
                                 <input class="form-control" type="text" name="gravatar" id="gravatar" value="{{ old('gravatar', $user->gravatar) }}" />
                                 <p style="padding-top: 3px;">
-                                    <img src="//secure.gravatar.com/avatar/{{ md5(strtolower(trim($user->gravatar))) }}" width="30" height="30" alt="{{ $user->display_name }} avatar image">
+                                    <img src="//secure.gravatar.com/avatar/{{ md5(strtolower(trim($user->gravatar))) }}" width="30" height="30" referrerpolicy="no-referrer" alt="{{ $user->display_name }} avatar image">
                                     {!! trans('general.gravatar_url') !!}
                                 </p>
                             </x-slot:input>

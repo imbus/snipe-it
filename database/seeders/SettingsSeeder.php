@@ -37,6 +37,8 @@ class SettingsSeeder extends Seeder
         $settings->ldap_enabled = '1';
         $settings->ldap_server = 'ldap://ldap.forumsys.com';
         $settings->is_ad = false;
+        $settings->label2_enable = 1;
+        $settings->label2_template = 'DefaultLabel';
         $settings->ldap_tls = false;
         $settings->ldap_server_cert_ignore = false;
         $settings->ldap_client_tls_cert = null;
@@ -68,7 +70,7 @@ class SettingsSeeder extends Seeder
 
         if ($user = User::where('username', '=', 'admin')->first()) {
             $user->locale = 'en-US';
-            $user->enable_sound = 1;
+            $user->enable_sounds = 1;
             $user->enable_confetti = 1;
             $user->save();
         }

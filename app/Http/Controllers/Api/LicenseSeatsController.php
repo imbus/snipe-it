@@ -9,11 +9,11 @@ use App\Http\Transformers\LicenseSeatsTransformer;
 use App\Models\Asset;
 use App\Models\License;
 use App\Models\LicenseSeat;
-use App\Models\Setting;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 
 class LicenseSeatsController extends Controller
@@ -54,6 +54,9 @@ class LicenseSeatsController extends Controller
                 $seats->orderBy('updated_at', $order);
             }
 
+            // tie-breaker for stabling pagination with duplicate sort values
+            $seats->orderBy('license_seats.id', $order);
+
             $total = $seats->count();
 
             // Make sure the offset and limit are actually integers and do not exceed system limits
@@ -85,6 +88,11 @@ class LicenseSeatsController extends Controller
     {
 
         $this->authorize('view', License::class);
+
+        // Load the owning License through CompanyableScope first
+        if (!License::find($licenseId)) {
+            return response()->json(Helper::formatStandardApiResponse('error', null, 'Seat ID or license not found or the seat does not belong to this license'));
+        }
 
         if ($licenseSeat = LicenseSeat::where('license_id', $licenseId)->find($seatId)) {
             return (new LicenseSeatsTransformer)->transformLicenseSeat($licenseSeat);
@@ -169,7 +177,7 @@ class LicenseSeatsController extends Controller
                         return;
                     }
 
-                    if ((Setting::getSettings()->full_multiple_companies_support == '1') && (! $targetUser->companies()->where('companies.id', $license->company_id)->exists())) {
+                    if (! $license->canCheckoutTo($targetUser)) {
                         $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, trans('general.error_user_company')));
 
                         return;
@@ -187,7 +195,7 @@ class LicenseSeatsController extends Controller
                         return;
                     }
 
-                    if ((Setting::getSettings()->full_multiple_companies_support == '1') && ($license->company_id !== $targetAsset->company_id)) {
+                    if (! $license->canCheckoutTo($targetAsset)) {
                         $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, trans('general.error_user_company')));
 
                         return;
@@ -216,6 +224,19 @@ class LicenseSeatsController extends Controller
 
                 // Are the assignment fields cleared? If yes, this is a checkin operation.
                 $is_checkin = ($assignmentTouched && $licenseSeat->assigned_to === null && $licenseSeat->asset_id === null);
+
+                // The method-level authorize() above requires licenses.checkout
+                // because most calls to this endpoint reassign a seat. When the
+                // update instead clears the assignment (a checkin), require the
+                // dedicated licenses.checkin permission too. Gate on the
+                // specific license so FMCS company scoping runs too (a caller
+                // in a different company shouldn't be able to free a seat on
+                // this one even with the permission bit).
+                if ($is_checkin && ! Gate::allows('checkin', $license)) {
+                    $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, trans('general.unauthorized')), 403);
+
+                    return;
+                }
 
                 // The logging functions expect only one "target"; assets take precedence over users.
                 $target = null;

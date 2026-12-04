@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Requests\ImageUploadRequest;
 use App\Models\Company;
+use App\Models\CompanyableScope;
 use App\Models\Department;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
@@ -15,7 +16,6 @@ class DepartmentsController extends Controller
     public function __construct()
     {
         $this->middleware('auth');
-        parent::__construct();
     }
 
     /**
@@ -71,8 +71,6 @@ class DepartmentsController extends Controller
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $id
-     *
      * @since [v4.0]
      */
     public function show(Department $department): View|RedirectResponse
@@ -102,15 +100,13 @@ class DepartmentsController extends Controller
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $locationId
-     *
      * @since [v4.0]
      */
     public function destroy(Department $department): RedirectResponse
     {
         $this->authorize('delete', $department);
 
-        if ($department->users->count() > 0) {
+        if ($department->users()->withoutGlobalScope(CompanyableScope::class)->count() > 0) {
             return redirect()->to(route('departments.index'))->with('error', trans('admin/departments/message.assoc_users'));
         }
 
@@ -130,9 +126,6 @@ class DepartmentsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @see LocationsController::postCreate() method that validates and stores
-     *
-     * @param  int  $departmentId
-     *
      * @since [v1.0]
      */
     public function edit(Department $department): View|RedirectResponse
@@ -148,9 +141,6 @@ class DepartmentsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @see LocationsController::postCreate() method that validates and stores
-     *
-     * @param  int  $departmentId
-     *
      * @since [v1.0]
      */
     public function update(ImageUploadRequest $request, Department $department): RedirectResponse

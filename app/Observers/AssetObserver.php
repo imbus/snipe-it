@@ -2,12 +2,14 @@
 
 namespace App\Observers;
 
-use App\Models\Actionlog;
 use App\Models\Asset;
+use App\Models\CalendarEvent;
+use App\Models\CheckoutRequest;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Setting;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 
 class AssetObserver
 {
@@ -22,12 +24,8 @@ class AssetObserver
         $attributesOriginal = $asset->getRawOriginal();
         $same_checkout_counter = false;
         $same_checkin_counter = false;
+        $same_requests_counter = false;
         $restoring_or_deleting = false;
-
-        // This is a gross hack to prevent the double logging when restoring an asset
-        if (array_key_exists('deleted_at', $attributes) && array_key_exists('deleted_at', $attributesOriginal)) {
-            $restoring_or_deleting = (($attributes['deleted_at'] != $attributesOriginal['deleted_at']));
-        }
 
         if (array_key_exists('checkout_counter', $attributes) && array_key_exists('checkout_counter', $attributesOriginal)) {
             $same_checkout_counter = (($attributes['checkout_counter'] == $attributesOriginal['checkout_counter']));
@@ -37,34 +35,10 @@ class AssetObserver
             $same_checkin_counter = (($attributes['checkin_counter'] == $attributesOriginal['checkin_counter']));
         }
 
-        // If the asset isn't being checked out, log the update.
-        // (Checkout/checkin/audit actions already create their own log entries; the audit
-        // path uses unsetEventDispatcher() so it never reaches this observer.)
-        if (array_key_exists('assigned_to', $attributes) && array_key_exists('assigned_to', $attributesOriginal)
-            && ($attributes['assigned_to'] == $attributesOriginal['assigned_to'])
-            && ($same_checkout_counter) && ($same_checkin_counter)
-            && ($attributes['last_checkout'] == $attributesOriginal['last_checkout']) && (! $restoring_or_deleting)) {
-            $changed = [];
-
-            foreach ($asset->getRawOriginal() as $key => $value) {
-                if ((array_key_exists($key, $asset->getAttributes())) && ($asset->getRawOriginal()[$key] != $asset->getAttributes()[$key])) {
-                    $changed[$key]['old'] = $asset->getRawOriginal()[$key];
-                    $changed[$key]['new'] = $asset->getAttributes()[$key];
-                }
-            }
-
-            if (empty($changed)) {
-                return;
-            }
-
-            $logAction = new Actionlog;
-            $logAction->item_type = Asset::class;
-            $logAction->item_id = $asset->id;
-            $logAction->action_date = date('Y-m-d H:i:s');
-            $logAction->created_at = date('Y-m-d H:i:s');
-            $logAction->created_by = auth()->id();
-            $logAction->log_meta = json_encode($changed);
-            $logAction->logaction('update');
+        // Loggable::log_lifecycle_events() now handles suppression of update
+        // logs during request-counter changes.
+        if (array_key_exists('requests_counter', $attributes) && array_key_exists('requests_counter', $attributesOriginal)) {
+            $same_requests_counter = (($attributes['requests_counter'] == $attributesOriginal['requests_counter']));
         }
     }
 
@@ -83,38 +57,31 @@ class AssetObserver
             $number = substr($tag, strlen($prefix));
             // IF - auto_increment_assets is on, AND (there is no prefix OR the prefix matches the start of the tag)
             //      AND the rest of the string after the prefix is all digits, THEN...
-            if ($settings->auto_increment_assets && ($prefix == '' || strpos($tag, $prefix) === 0) && preg_match('/\d+/', $number) === 1) {
-                // new way of auto-trueing-up auto_increment ID's
-                $next_asset_tag = intval($number, 10) + 1;
-                // we had to use 'intval' because the $number could be '01234' and
-                // might get interpreted in Octal instead of decimal
+            $computedTag = ($settings->auto_increment_assets && ($prefix == '' || strpos($tag, $prefix) === 0) && preg_match('/\d+/', $number) === 1)
+                ? intval($number, 10) + 1
+                : null;
 
-                // only modify the 'next' one if it's *bigger* than the stored base
-                //
-                if ($next_asset_tag > $settings->next_auto_tag_base && $next_asset_tag < PHP_INT_MAX) {
-                    $settings->next_auto_tag_base = $next_asset_tag;
-                    $settings->save();
+            // Defer the settings write until after asset-create
+            // transaction commits.
+            DB::afterCommit(function () use ($settings, $computedTag) {
+                if ($computedTag !== null) {
+                    if ($computedTag < PHP_INT_MAX) {
+                        DB::table('settings')
+                            ->where('id', $settings->id)
+                            ->where('next_auto_tag_base', '<', $computedTag)
+                            ->update(['next_auto_tag_base' => $computedTag]);
+                    }
+
+                    return;
                 }
 
-            } else {
-                // legacy method
-                $settings->increment('next_auto_tag_base');
-                $settings->save();
-            }
+                // Legacy method for non-matching tag shapes. Atomic
+                // server-side increment, still no updated_at write.
+                DB::table('settings')
+                    ->where('id', $settings->id)
+                    ->increment('next_auto_tag_base');
+            });
         }
-
-        $logAction = new Actionlog;
-        $logAction->item_type = Asset::class; // can we instead say $logAction->item = $asset ?
-        $logAction->item_id = $asset->id;
-        $logAction->action_date = date('Y-m-d H:i:s');
-        $logAction->created_at = date('Y-m-d H:i:s');
-        // See AssetModelObserver::created for the seeder-friendly
-        // auth fallback rationale.
-        $logAction->created_by = auth()->id() ?? $asset->created_by;
-        if ($asset->imported) {
-            $logAction->setActionSource('importer');
-        }
-        $logAction->logaction('create');
 
         // Every new asset is a transaction: supplier, price, currency,
         // date. Record it as Order + OrderItem regardless of whether
@@ -168,19 +135,86 @@ class AssetObserver
     }
 
     /**
-     * Listen to the Asset deleting event.
+     * Keep the asset's linked OrderItem (and its parent Order) in
+     * step with edits to `purchase_cost` / `order_number` so downstream
+     * order-side reads (lastOrderDefaults, order-based reports) don't
+     * diverge from the current asset row. Only fires when those
+     * specific fields actually change, so unrelated saves stay cheap.
      *
-     * @return void
+     * Scope note: this handles the two fields the bulk edit form
+     * writes on the order-details side. Broader drift on
+     * `supplier_id`, `purchase_date`, `company_id`, and the missing
+     * per-asset `currency` column are captured in the orders-sync
+     * follow-up. See GH #19564.
      */
-    public function deleting(Asset $asset)
+    public function updated(Asset $asset): void
     {
-        $logAction = new Actionlog;
-        $logAction->item_type = Asset::class;
-        $logAction->item_id = $asset->id;
-        $logAction->created_at = date('Y-m-d H:i:s');
-        $logAction->action_date = date('Y-m-d H:i:s');
-        $logAction->created_by = auth()->id();
-        $logAction->logaction('delete');
+        if (! $asset->wasChanged(['purchase_cost', 'order_number'])) {
+            return;
+        }
+
+        $orderItem = OrderItem::where('item_type', Asset::class)
+            ->where('item_id', $asset->id)
+            ->first();
+
+        if (! $orderItem) {
+            // Legacy assets that predate the orders refactor may not
+            // have an OrderItem row. Skip silently — the create-path
+            // is the only place that mints one.
+            return;
+        }
+
+        if ($asset->wasChanged('purchase_cost')) {
+            $orderItem->price = $asset->purchase_cost;
+            $orderItem->save();
+        }
+
+        if ($asset->wasChanged('order_number')) {
+            $newNumber = trim((string) ($asset->order_number ?? '')) ?: null;
+            $oldOrderId = $orderItem->order_id;
+
+            // Rebuild the (order_number, supplier_id, company_id)
+            // dedupe key from the create-path. A blank order_number
+            // becomes a distinct Order each time, matching create.
+            if ($newNumber !== null) {
+                $targetOrder = Order::firstOrNew(
+                    [
+                        'order_number' => $newNumber,
+                        'supplier_id' => $asset->supplier_id,
+                        'company_id' => $asset->company_id,
+                    ],
+                    [
+                        'purchase_date' => $asset->purchase_date,
+                    ],
+                );
+                if (! $targetOrder->exists) {
+                    $targetOrder->created_by = auth()->id() ?? $asset->created_by;
+                    $targetOrder->save();
+                }
+            } else {
+                $targetOrder = new Order([
+                    'order_number' => null,
+                    'supplier_id' => $asset->supplier_id,
+                    'company_id' => $asset->company_id,
+                    'purchase_date' => $asset->purchase_date,
+                ]);
+                $targetOrder->created_by = auth()->id() ?? $asset->created_by;
+                $targetOrder->save();
+            }
+
+            $orderItem->order_id = $targetOrder->id;
+            $orderItem->save();
+
+            // Clean up the previous Order if nothing else points at
+            // it. Avoids leaving orphan rows behind when a rename
+            // happens to be the only OrderItem on the old Order.
+            if ($oldOrderId && $oldOrderId !== $targetOrder->id) {
+                $oldOrder = Order::find($oldOrderId);
+                if ($oldOrder && $oldOrder->orderItems()->count() === 0) {
+                    $oldOrder->delete();
+                }
+            }
+        }
     }
 
     /**
@@ -188,15 +222,26 @@ class AssetObserver
      *
      * @return void
      */
+    public function deleting(Asset $asset)
+    {
+        // Sync-adapter identity rows would otherwise become orphans
+        // that violate the unique(source, external_id) constraint on
+        // the next sync run when the vendor keeps reporting the same
+        // host. If the admin later restores the asset the link is gone,
+        // and the next sync creates a fresh identity for it.
+        DB::table('asset_external_sources')->where('asset_id', $asset->id)->delete();
+    }
+
+    /**
+     * Restore reservation calendar events when the asset is restored.
+     *
+     * @return void
+     */
     public function restoring(Asset $asset)
     {
-        $logAction = new Actionlog;
-        $logAction->item_type = Asset::class;
-        $logAction->item_id = $asset->id;
-        $logAction->action_date = date('Y-m-d H:i:s');
-        $logAction->created_at = date('Y-m-d H:i:s');
-        $logAction->created_by = auth()->id();
-        $logAction->logaction('restore');
+        $this->reservationCalendarEventsFor($asset)
+            ->whereNotNull('deleted_at')
+            ->restore();
     }
 
     /**
@@ -235,5 +280,20 @@ class AssetObserver
         if ((! is_null($asset->asset_eol_date)) && (! is_null($asset->purchase_date)) && (is_null($asset->model?->eol) || ($asset->model?->eol == 0))) {
             $asset->eol_explicit = true;
         }
+    }
+
+    private function reservationCalendarEventsFor(Asset $asset)
+    {
+        // we need this because this is an _intersection_ of two different traits -
+        // Requestable, and HasCalendarEvents
+        $requestIds = CheckoutRequest::withTrashed()
+            ->where('requestable_type', Asset::class)
+            ->where('requestable_id', $asset->id)
+            ->select('id');
+
+        return CalendarEvent::withTrashed()
+            ->where('source_type', CheckoutRequest::class)
+            ->whereIn('source_id', $requestIds)
+            ->where('event_type', 'request.reservation');
     }
 }

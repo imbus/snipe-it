@@ -3,7 +3,6 @@
 namespace App\Http\Requests;
 
 use App\Helpers\Helper;
-use App\Models\Category;
 use App\Models\Consumable;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Support\Facades\Gate;
@@ -25,14 +24,6 @@ class StoreConsumableRequest extends ImageUploadRequest
         if ($this->filled('purchase_cost') && ! is_float($this->input('purchase_cost')) && preg_match('/^[\d.,]+$/', (string) $this->input('purchase_cost'))) {
             $this->merge(['purchase_cost' => Helper::ParseCurrency($this->input('purchase_cost'))]);
         }
-
-        if ($this->category_id) {
-            if ($category = Category::find($this->category_id)) {
-                $this->merge([
-                    'category_type' => $category->category_type ?? null,
-                ]);
-            }
-        }
     }
 
     /**
@@ -43,16 +34,15 @@ class StoreConsumableRequest extends ImageUploadRequest
     public function rules(): array
     {
         return array_merge(
-            ['category_type' => 'in:consumable'],
+            [
+                'category_id' => 'integer|nullable',
+                'company_id' => 'integer|nullable',
+                'manufacturer_id' => 'integer|nullable',
+                'location_id' => 'integer|nullable',
+                'default_supplier_id' => 'integer|nullable',
+            ],
             parent::rules(),
         );
-    }
-
-    public function messages(): array
-    {
-        $messages = ['category_type.in' => trans('admin/consumables/message.invalid_category_type')];
-
-        return $messages;
     }
 
     public function response(array $errors)

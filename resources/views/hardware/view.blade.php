@@ -70,7 +70,7 @@
                     <x-tabs.note-tab :item="$asset" count="{{ $asset->journal->count() }}"/>
                     <x-tabs.files-tab :item="$asset" count="{{ $asset->uploads()->count() }}"/>
                     <x-tabs.model-files-tab :item="$asset->model" count="{{ $asset->model?->uploads()->count() }}"/>
-                    <x-tabs.history-tab count="{{ $asset->history()->count() }}" :model="$asset"/>
+                    <x-tabs.history-tab count="{{ $asset->historyCount() }}" :model="$asset"/>
                     <x-tabs.upload-tab :item="$asset"/>
                 </x-slot:tabnav>
 
@@ -187,12 +187,47 @@
                                 @endif
 
 
-                                @if (($asset->model) && ($asset->model->fieldset))
-                                    @foreach($asset->model->fieldset->fields as $field)
+                                @if ($asset->custom_fieldset)
+                                    @foreach($asset->custom_fieldset->fields as $field)
                                         <x-data-row :label="$field->name">
                                             <x-info-element.customfield :item="$asset" :field="$field"/>
                                         </x-data-row>
                                     @endforeach
+                                @endif
+
+                                {{-- Sync-adapter-populated network / OS
+                                     inventory. Only renders per-field
+                                     when a value exists so assets that
+                                     never got synced (or that skipped
+                                     these mappings) don't show empty
+                                     rows. --}}
+                                @if ($asset->display_external_source)
+                                    @if ($asset->display_external_source->primary_mac)
+                                        <x-data-row :label="trans('admin/settings/sync_adapters.field_mac')" copy_what="external_mac">
+                                            {{ $asset->display_external_source->primary_mac }}
+                                        </x-data-row>
+                                    @endif
+                                    @if ($asset->display_external_source->primary_ip)
+                                        <x-data-row :label="trans('admin/settings/sync_adapters.field_ip')" copy_what="external_ip">
+                                            {{ $asset->display_external_source->primary_ip }}
+                                        </x-data-row>
+                                    @endif
+                                    @if ($asset->display_external_source->os)
+                                        <x-data-row :label="trans('admin/settings/sync_adapters.field_os')" copy_what="external_os">
+                                            {{ $asset->display_external_source->os }}
+                                        </x-data-row>
+                                    @endif
+                                    @if ($asset->display_external_source->os_version)
+                                        <x-data-row :label="trans('admin/settings/sync_adapters.field_os_version')" copy_what="external_os_version">
+                                            {{ $asset->display_external_source->os_version }}
+                                        </x-data-row>
+                                    @endif
+                                    @if ($asset->display_external_source->last_seen)
+                                        <x-data-row :label="trans('admin/settings/sync_adapters.field_last_seen')" copy_what="external_last_seen">
+                                            {{ $asset->display_external_source->last_seen->diffForHumans() }}
+                                            <span class="text-muted">({{ Helper::getFormattedDateObject($asset->display_external_source->last_seen, 'datetime', false) }})</span>
+                                        </x-data-row>
+                                    @endif
                                 @endif
 
 
@@ -216,6 +251,8 @@
 
                             </x-page-data>
                             <!-- ./ definition list content -->
+
+                            <x-timeline :item="$asset"/>
 
                         </x-page-column>
                         <!-- ./ definition list column -->
@@ -265,7 +302,7 @@
                                 </x-well>
                             @endif
 
-                            <x-well class="well-sm">
+                            <x-well class="well-sm" data-hideable="cost">
                                 <div class="well-display">
                                     <x-data-row icon_type="money" :label="trans('general.purchase_cost')" align="right">
                                         {{ Helper::formatCurrencyOutput($asset->purchase_cost) }}
@@ -330,6 +367,8 @@
                         </x-page-column>
                         <!-- end side stats  column -->
 
+                        <x-visibility-toggles :toggles="['timeline', 'null-fields', 'cost']"/>
+
                     </x-tabs.pane>
 
                     <x-tabs.pane name="licenses" :count="$asset->licenses->count()">
@@ -340,7 +379,8 @@
                         @can('checkin', \App\Models\License::class)
                         <x-slot:bulkactions>
                             <x-table.bulk-actions
-                                action_route="{{ route('licenses.bulkcheckin.selected') }}"
+                                name="assetLicenses"
+                                action_route="{{ route('licenses.bulkcheckin.show') }}"
                                 model_name="seat"
                             >
                                 <option value="checkin">{{ trans('general.checkin') }}</option>
@@ -350,6 +390,7 @@
 
                         @can('view', \App\Models\License::class)
                         <x-table
+                            name="assetLicenses"
                             show_search="false"
                             api_url="{{ route('api.assets.licenselist', $asset) }}"
                             :presenter="\App\Presenters\LicensePresenter::dataTableLayoutSeatsCheckedOutToAssets()"
@@ -359,11 +400,11 @@
                     </x-tabs.pane>
 
                     <x-tabs.pane name="components" :count="$asset->components->sum('assigned_qty')">
-                        <x-table.components :table_header="trans('general.components')" :presenter="\App\Presenters\ComponentPresenter::checkedOut()" :route="route('api.assets.assigned_components', $asset)"/>
+                        <x-table.components name="assetComponents" :table_header="trans('general.components')" :presenter="\App\Presenters\ComponentPresenter::checkedOut()" :route="route('api.assets.assigned_components', $asset)"/>
                     </x-tabs.pane>
 
                     <x-tabs.pane name="assets" :count="$asset->assignedAssets()->AssetsForShow()->count()">
-                        <x-table.assets :route="route('api.assets.index',['assigned_to' => $asset->id, 'assigned_type' => 'App\Models\Asset'])"/>
+                        <x-table.assets name="assetChildAssets" :route="route('api.assets.index',['assigned_to' => $asset->id, 'assigned_type' => 'App\Models\Asset'])"/>
                     </x-tabs.pane>
 
                     <x-tabs.pane name="accessories" :count="$asset->assignedAccessories->count()">
@@ -396,7 +437,7 @@
 
                     <!-- start audits tab pane -->
                     <x-tabs.pane name="audits">
-                        <x-table.history
+                        <x-table.history name="assetAudits"
                             :table_header="trans('general.audits')"
                             :model="$asset"
                             :route="route('api.activity.index', ['item_id' => $asset->id, 'item_type' => 'asset', 'action_type' => 'audit'])"
@@ -408,7 +449,7 @@
 
                     <!-- start notes tab pane -->
                     <x-tabs.pane name="notes">
-                        <x-table.history
+                        <x-table.history name="assetNotes"
                             :table_header="trans('general.notes')"
                             :model="$asset" :route="route('api.activity.index', ['item_id' => $asset->id, 'item_type' => 'asset', 'action_type' => 'note added'])"
                             :hide_fields="['id','action_type', 'item', 'changed', 'target','file','file_download','quantity','changed','serial','signature_file','log_meta','order_number']"
@@ -427,7 +468,7 @@
 
                     <!-- start history tab pane -->
                     <x-tabs.pane name="history">
-                        <x-table.history
+                        <x-table.history name="assetHistory"
                             :model="$asset"
                             :route="route('api.assets.history', $asset)"
                             :hide_fields="['order_number']"
@@ -473,13 +514,22 @@
 
     @section('moar_scripts')
         @can('files', $asset)
-            @include ('modals.upload-file', ['item_type' => 'asset', 'item_id' => $asset->id])
+            <x-modals.upload-file item-type="asset" :item-id="$asset->id" />
         @endcan
         @can('update', $asset)
-        @include ('modals.add-note', ['type' => 'asset', 'id' => $asset->id])
+        <x-modals.add-note type="asset" :id="$asset->id" />
     @endcan
         @include ('partials.bootstrap-table')
         <x-modals.maintenance-complete />
+
+        <x-table.advanced-search
+            tableId="assetChildAssetsListingTable"
+            :model="\App\Models\Asset::class"
+        />
+        <x-table.advanced-search
+            tableId="assetMaintenanceListingTable"
+            :model="\App\Models\Maintenance::class"
+        />
     @endsection
 
 @stop

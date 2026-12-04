@@ -31,4 +31,15 @@ return [
         'success' => 'Lokalita bola úspešne odstránená.',
     ],
 
+    'bulkedit' => [
+        'error' => 'Neboli zmenené žiadne polia, preto nebolo nič aktualizované.',
+        'success' => 'Lokalita bola úspešne aktualizovaná.|:count lokalít bolo úspešne aktualizovaných.',
+        'warn' => 'Upravte polia nižšie, ak chcete aktualizovať túto lokalitu. Polia, ktoré necháte prázdne, sa v lokalite nezmenia.|Upravte polia nižšie, ak chcete aktualizovať vybrané lokality v počte :count. Polia, ktoré necháte prázdne, sa v žiadnej z nich nezmenia.',
+        'show_selected' => '1 vybraná lokalita|:count vybraných lokalít',
+        'company_scope_mismatch_partial' => 'Spoločnosť nebola zmenená pri 1 lokalite, pretože položky alebo používatelia v tejto lokalite patria rôznym spoločnostiam. Najprv ich aktualizujte alebo presuňte.|Spoločnosť nebola zmenená pri :count lokalitách, pretože položky alebo používatelia v týchto lokalitách patria rôznym spoločnostiam. Najprv ich aktualizujte alebo presuňte.',
+        'company_scope_mismatch_all' => 'Žiadne lokality neboli preradené. Požadovaná spoločnosť nezodpovedá položkám ani používateľom vo vybranej lokalite.|Žiadne lokality neboli preradené. Požadovaná spoločnosť nezodpovedá položkám ani používateľom v žiadnej z :count vybraných lokalít.',
+        'parent_company_mismatch_partial' => 'Nadradená lokalita ani spoločnosť nebola zmenená pri 1 lokalite, pretože by lokalita patrila inej spoločnosti ako jej nadradená lokalita.|Nadradená lokalita ani spoločnosť nebola zmenená pri :count lokalitách, pretože by tieto lokality patrili inej spoločnosti ako ich nadradená lokalita.',
+        'parent_company_mismatch_all' => 'Neboli uložené žiadne zmeny. Pri požadovanej nadradenej lokalite alebo spoločnosti by lokalita patrila inej spoločnosti ako jej nadradená lokalita.|Neboli uložené žiadne zmeny. Pri požadovanej nadradenej lokalite alebo spoločnosti by každá z :count vybraných lokalít patrila inej spoločnosti ako jej nadradená lokalita.',
+    ],
+
 ];

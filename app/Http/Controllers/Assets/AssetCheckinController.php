@@ -25,7 +25,6 @@ class AssetCheckinController extends Controller
      *
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
-     * @param  int  $assetId
      * @param  string  $backto
      *
      * @since [v1.0]
@@ -43,9 +42,6 @@ class AssetCheckinController extends Controller
         if (! $asset->model) {
             return redirect()->route('hardware.show', $asset->id)->with('error', trans('admin/hardware/general.model_invalid_fix'));
         }
-
-        // Invoke the validation to see if the audit will complete successfully
-        $asset->setRules($asset->getRules() + $asset->customFieldValidationRules());
 
         if ($asset->isInvalid()) {
             // Also flash the specific error messages so they surface
@@ -70,12 +66,15 @@ class AssetCheckinController extends Controller
         $showRequestableToggle = is_numeric($selectedStatusId)
             && in_array((int) $selectedStatusId, $deployableStatusIds, true);
 
+        $checkoutLog = $asset->checkouts()->first();
+
         return view('hardware/checkin', compact('asset', 'target_option'))
             ->with('item', $asset)
             ->with('statusLabel_list', Helper::statusLabelList())
             ->with('deployable_status_ids', $deployableStatusIds)
             ->with('show_requestable_toggle', $showRequestableToggle)
             ->with('backto', $backto)
+            ->with('checkoutLog', $checkoutLog)
             ->with('table_name', 'Assets');
     }
 
@@ -112,6 +111,7 @@ class AssetCheckinController extends Controller
             'App\Models\User' => 'user',
             'App\Models\Location' => 'location',
             'App\Models\Asset' => 'asset',
+            default => null,
         });
 
         $asset->expected_checkin = null;
@@ -141,7 +141,7 @@ class AssetCheckinController extends Controller
         }
 
         // Add any custom fields that should be included in the checkout
-        $asset->customFieldsForCheckinCheckout('display_checkin');
+        $asset->custom_fill($request, false, 'display_checkin');
 
         $this->migrateLegacyLocations($asset);
 
@@ -209,7 +209,7 @@ class AssetCheckinController extends Controller
         session()->put('redirect_option', $request->input('redirect_option'));
 
         // Add any custom fields that should be included in the checkout
-        $asset->customFieldsForCheckinCheckout('display_checkin');
+        $asset->custom_fill($request, false, 'display_checkin');
 
         if ($asset->save()) {
             // Update the location of any child assets

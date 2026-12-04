@@ -3,16 +3,20 @@
 namespace App\Presenters;
 
 /**
- * Class AssetModelPresenter
+ * Class MaintenancesPresenter
+ *
+ * @property \App\Models\Maintenance $model
  */
 class MaintenancesPresenter extends Presenter
 {
     /**
-     * Json Column Layout for bootstrap table
+     * Json Column Layout for bootstrap table. Pass fields to drop
+     * from the layout in $hide_fields.
      *
+     * @param  array<int, string>  $hide_fields
      * @return string
      */
-    public static function dataTableLayout()
+    public static function dataTableLayout(array $hide_fields = [])
     {
         $layout = [
             [
@@ -64,7 +68,7 @@ class MaintenancesPresenter extends Presenter
             ], [
                 'field' => 'asset_name',
                 'scope' => 'col',
-                'searchable' => true,
+                'searchable' => false,
                 'sortable' => true,
                 'title' => trans('admin/maintenances/table.asset_name'),
                 'formatter' => 'assetNameLinkFormatter',
@@ -78,7 +82,7 @@ class MaintenancesPresenter extends Presenter
             ], [
                 'field' => 'serial',
                 'scope' => 'col',
-                'searchable' => true,
+                'searchable' => false,
                 'sortable' => true,
                 'title' => trans('admin/hardware/table.serial'),
                 'formatter' => 'assetSerialLinkFormatter',
@@ -161,7 +165,7 @@ class MaintenancesPresenter extends Presenter
             ], [
                 'field' => 'completed_at',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/maintenances/form.completed_at'),
@@ -170,7 +174,7 @@ class MaintenancesPresenter extends Presenter
             ], [
                 'field' => 'completed_by',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => false,
                 'switchable' => true,
                 'title' => trans('admin/maintenances/form.completed_by'),
@@ -221,7 +225,7 @@ class MaintenancesPresenter extends Presenter
             ], [
                 'field' => 'created_by',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'title' => trans('general.created_by'),
                 'visible' => false,
@@ -257,6 +261,13 @@ class MaintenancesPresenter extends Presenter
             ],
         ];
 
+        if ($hide_fields !== []) {
+            $layout = array_values(array_filter(
+                $layout,
+                fn (array $col) => ! in_array($col['field'], $hide_fields, true),
+            ));
+        }
+
         return json_encode($layout);
     }
 
@@ -282,7 +293,7 @@ class MaintenancesPresenter extends Presenter
             [
                 'field' => 'asset_name',
                 'scope' => 'col',
-                'searchable' => true,
+                'searchable' => false,
                 'sortable' => true,
                 'title' => trans('admin/maintenances/table.asset_name'),
             ],
@@ -308,7 +319,7 @@ class MaintenancesPresenter extends Presenter
             [
                 'field' => 'serial',
                 'scope' => 'col',
-                'searchable' => true,
+                'searchable' => false,
                 'sortable' => true,
                 'title' => trans('admin/hardware/table.serial'),
             ], [
@@ -477,6 +488,19 @@ class MaintenancesPresenter extends Presenter
         ];
 
         return json_encode($layout);
+    }
+
+    /**
+     * Linked display name used by ActionlogPresenter::item() and any
+     * other caller rendering a maintenance reference in-line.
+     */
+    public function nameUrl()
+    {
+        if (auth()->user()->can('view', ['\App\Models\Maintenance', $this])) {
+            return '<a href="'.route('maintenances.show', $this->model->id).'">'.e($this->model->name).'</a>';
+        }
+
+        return e($this->model->name);
     }
 
     /**

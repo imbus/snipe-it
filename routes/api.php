@@ -2,6 +2,9 @@
 
 use App\Http\Controllers\Api;
 use App\Http\Controllers\Api\PredefinedFilterController;
+use App\Http\Middleware\EncryptApiSessionCookies;
+use App\Http\Middleware\RecoverLegacyPassportSession;
+use Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse;
 use Illuminate\Support\Facades\Route;
 use Laravel\Passport\Client;
 
@@ -17,6 +20,106 @@ use Laravel\Passport\Client;
 */
 
 Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], function () {
+    /**
+     * OrderItems (acquisition line-items). Standard REST index, filter
+     * by item_type + item_id for a specific parent, or asset_model_id
+     * for the AssetModel aggregate.
+     */
+    Route::get('order-items', [Api\OrderItemsController::class, 'index'])->name('api.order-items.index');
+    // end account group
+    /**
+     * Accessories routes
+     */
+    Route::group(['prefix' => 'accessories'], function () {
+        Route::get('{accessory}/history', [Api\AccessoriesController::class, 'history'])->name('api.accessories.history')->withTrashed();
+        Route::post('{accessory}/adjust-quantity', [Api\AccessoriesController::class, 'adjustQuantity'])->name('api.accessories.adjust-quantity');
+    });
+    // end departments API routes
+    /**
+     * Components API routes
+     */
+    Route::group(['prefix' => 'components'], function () {
+        Route::get('{component}/history', [Api\ComponentsController::class, 'history'])->name('api.components.history')->withTrashed();
+    });
+    Route::post('components/{component}/adjust-quantity', [Api\ComponentsController::class, 'adjustQuantity'])->name('api.components.adjust-quantity');
+    // end components API routes
+    /**
+     * Consumables API routes
+     */
+    Route::group(['prefix' => 'consumables'], function () {
+        Route::get('{consumable}/history', [Api\ConsumablesController::class, 'history'])->name('api.consumables.history')->withTrashed();
+    });
+    // end groups API routes
+    /**
+     * Assets API routes
+     */
+    Route::group(['prefix' => 'hardware'], function () {
+        Route::get('{asset}/history', [Api\AssetsController::class, 'history'])->name('api.assets.history')->withTrashed();
+        // Bulk audit: `ids` array in the request body, per-row envelope response.
+        // Declared BEFORE `{asset}/audit` so /hardware/audit/bulk matches this
+        // route instead of being interpreted as {asset}=audit.
+        Route::post('audit/bulk', [Api\AssetsController::class, 'bulkAudit'])->name('api.asset.bulk-audit');
+        Route::get('{asset}/assigned/components', [Api\AssetsController::class, 'assignedComponents'])->name('api.assets.assigned_components');
+    });
+    // Bulk update: `ids` array in the request body, per-row envelope response.
+    // Declared BEFORE the singular {asset} routes so PATCH /hardware/bulk hits
+    // this handler instead of trying to bind "bulk" as an Asset.
+    Route::patch('/hardware/bulk', [Api\AssetsController::class, 'bulkUpdate'])->name('api.assets.bulk-update');
+    /**
+     * Asset maintenances API routes
+     */
+    Route::get('/maintenances/{maintenance}/history', [Api\MaintenancesController::class, 'history'])->name('api.maintenances.history')->withTrashed();
+    Route::get('/maintenances/{maintenance}/notes', [Api\MaintenancesController::class, 'notesIndex'])->name('api.maintenances.notes.index');
+    Route::post('/maintenances/{maintenance}/notes', [Api\MaintenancesController::class, 'notesStore'])->name('api.maintenances.notes.store');
+    Route::post('/maintenances/{maintenance}/complete', [Api\MaintenancesController::class, 'complete'])->name('api.maintenances.complete');
+    /**
+     * Licenses API routes
+     */
+    Route::group(['prefix' => 'licenses'], function () {
+        Route::get('{license}/history', [Api\LicensesController::class, 'history'])->name('api.licenses.history')->withTrashed();
+        Route::post('{license_id}/checkout', [Api\LicensesController::class, 'checkout'])->name('api.licenses.checkout');
+        Route::post('{license_id}/checkin', [Api\LicensesController::class, 'checkin'])->name('api.licenses.checkin');
+    });
+    // end license API routes
+    /**
+     * Locations API routes
+     */
+    Route::group(['prefix' => 'locations'], function () {
+        Route::get('{location}/history', [Api\LocationsController::class, 'history'])->name('api.locations.history')->withTrashed();
+    });
+    // end  manufacturers API routes
+    /**
+     * Asset models API routes
+     */
+    Route::group(['prefix' => 'models'], function () {
+        Route::get('{model}/history', [Api\AssetModelsController::class, 'history'])->name('api.models.history')->withTrashed();
+    });
+    // end asset models API routes
+    /**
+     * Asset notes API routes
+     */
+    Route::group(['prefix' => 'notes'], function () {
+        Route::post('{asset}/store', [Api\NotesController::class, 'store'])->name('api.notes.store');
+        Route::get('{asset}/index', [Api\NotesController::class, 'index'])->name('api.notes.index');
+    });
+    // end suppliers API routes
+    /**
+     * Users API routes
+     */
+    Route::group(['prefix' => 'users'], function () {
+        Route::get('{user}/history', [Api\UsersController::class, 'history'])->name('api.users.history')->withTrashed();
+        Route::post('ldapsync', [Api\UsersController::class, 'syncLdapUsers'])->name('api.users.ldapsync');
+    });
+    // end consumable routes
+    /**
+     * Reports API routes
+     */
+    Route::group(['prefix' => 'reports'], function () {
+        Route::get('activity/chart', [Api\ReportsController::class, 'activityChart'])->name('api.reports.activity.chart');
+    });
+});
+
+Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], function () {
 
     Route::get('/', function () {
         return response()->json(
@@ -28,12 +131,13 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
     });
 
     Route::withoutMiddleware(['api'])->get('/client', function () {
+        // Mobile is a PKCE/public client, so secret MUST be null.
         $client = Client::firstOrCreate(
             ['redirect' => 'com.grokability.snipeitmobile://home'],
             [
                 'name' => 'Snipe-IT Mobile App',
                 'user_id' => null,
-                'secret' => '',
+                'secret' => null,
                 'personal_access_client' => false,
                 'password_client' => false,
                 'revoked' => false,
@@ -44,15 +148,42 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]);
     });
     /**
+     * Bearer-authenticated self-logout. Revokes the access token that
+     * authenticated this request and any refresh token issued with it,
+     * so a client (custom SPA / mobile app) can call this on logout
+     * and be sure the token cannot silently renew. See
+     * ProfileController::logout for the design rationale and why we
+     * ship this rather than pointing callers at Passport's session-
+     * cookie-shaped DELETE /oauth/tokens/{id} route.
+     */
+    Route::post('logout', [Api\ProfileController::class, 'logout'])
+        ->name('api.logout');
+
+    Route::get('requests', [Api\CheckoutRequest::class, 'index'])
+        ->name('api.requests.index');
+
+    Route::get('unaccepted-acceptances', [Api\UnacceptedAcceptancesController::class, 'index'])
+        ->name('api.unaccepted-acceptances.index');
+
+    Route::post('unaccepted-acceptances/send-reminders', [Api\UnacceptedAcceptancesController::class, 'sendReminders'])
+        ->name('api.unaccepted-acceptances.send-reminders');
+
+    /**
      * Account routes
      */
     Route::group(['prefix' => 'account'], function () {
 
-        Route::get(
-            'requests',
+        Route::get('assets',
             [
                 Api\ProfileController::class,
-                'requestedAssets'
+                'assets',
+            ]
+        )->name('api.account.assets');
+
+        Route::get('requests',
+            [
+                Api\ProfileController::class,
+                'requestedAssets',
             ]
         )->name('api.assets.requested');
 
@@ -60,49 +191,86 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'eulas',
             [
                 Api\ProfileController::class,
-                'eulas'
+                'eulas',
             ]
         )->name('api.self.eulas');
 
         Route::post('request/{asset}', [Api\CheckoutRequest::class, 'store'])->name('api.assets.requests.store');
         Route::post('request/{asset}/cancel', [Api\CheckoutRequest::class, 'destroy'])->name('api.assets.requests.destroy');
 
-        Route::get(
-            'requestable/hardware',
+        // Consumable + Component request/cancel. Kept as type-prefixed
+        // routes rather than a polymorphic /request/{type}/{id} pattern
+        // so the existing /request/{asset} URL stays backwards-compat
+        // for API consumers already wired to it.
+        Route::post('request/consumable/{consumable}', [Api\CheckoutRequest::class, 'storeConsumable'])
+            ->name('api.consumables.requests.store');
+        Route::post('request/consumable/{consumable}/cancel', [Api\CheckoutRequest::class, 'destroyConsumable'])
+            ->name('api.consumables.requests.destroy');
+        Route::post('request/component/{component}', [Api\CheckoutRequest::class, 'storeComponent'])
+            ->name('api.components.requests.store');
+        Route::post('request/component/{component}/cancel', [Api\CheckoutRequest::class, 'destroyComponent'])
+            ->name('api.components.requests.destroy');
+        Route::post('request/license/{license}', [Api\CheckoutRequest::class, 'storeLicense'])
+            ->name('api.licenses.requests.store');
+        Route::post('request/license/{license}/cancel', [Api\CheckoutRequest::class, 'destroyLicense'])
+            ->name('api.licenses.requests.destroy');
+
+        Route::get('requestable/hardware',
             [
                 Api\AssetsController::class,
-                'requestable'
+                'requestable',
             ]
         )->name('api.assets.requestable');
 
-        Route::post(
-            'personal-access-tokens',
-            [
-                Api\ProfileController::class,
-                'createApiToken'
-            ]
-        )->name('api.personal-access-token.create');
+        // Requestable-item endpoints for the /account/requestable
+        // tabs. Each returns just the requestable rows the caller can
+        // see (RequestableFoos() scope + CompanyableTrait global scope
+        // handle the FMCS + location gating).
+        Route::get('requestable/models',
+            [Api\AssetModelsController::class, 'requestable']
+        )->name('api.assetmodels.requestable');
+        Route::get('requestable/accessories',
+            [Api\AccessoriesController::class, 'requestable']
+        )->name('api.accessories.requestable');
+        Route::get('requestable/consumables',
+            [Api\ConsumablesController::class, 'requestable']
+        )->name('api.consumables.requestable');
+        Route::get('requestable/components',
+            [Api\ComponentsController::class, 'requestable']
+        )->name('api.components.requestable');
+        Route::get('requestable/licenses',
+            [Api\LicensesController::class, 'requestable']
+        )->name('api.licenses.requestable');
 
-        Route::get(
-            'personal-access-tokens',
-            [
-                Api\ProfileController::class,
-                'showApiTokens'
-            ]
-        )->name('api.personal-access-token.index');
+        // Only token management needs the browser session's completed-2FA marker.
+        Route::middleware([
+            EncryptApiSessionCookies::class,
+            AddQueuedCookiesToResponse::class,
+            RecoverLegacyPassportSession::class,
+        ])->group(function () {
+            Route::post('personal-access-tokens',
+                [
+                    Api\ProfileController::class,
+                    'createApiToken',
+                ]
+            )->name('api.personal-access-token.create');
 
-        Route::delete(
-            'personal-access-tokens/{tokenId}',
-            [
-                Api\ProfileController::class,
-                'deleteApiToken'
-            ]
-        )->name('api.personal-access-token.delete');
+            Route::get('personal-access-tokens',
+                [
+                    Api\ProfileController::class,
+                    'showApiTokens',
+                ]
+            )->name('api.personal-access-token.index');
 
-
+            Route::delete('personal-access-tokens/{tokenId}',
+                [
+                    Api\ProfileController::class,
+                    'deleteApiToken',
+                ]
+            )->name('api.personal-access-token.delete');
+        });
 
     }); // end account group
-
 
     /**
      * Accessories routes
@@ -113,7 +281,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{accessory}/checkedout',
             [
                 Api\AccessoriesController::class,
-                'checkedout'
+                'checkedout',
             ]
         )->name('api.accessories.checkedout');
 
@@ -121,16 +289,15 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{accessory}/checkout',
             [
                 Api\AccessoriesController::class,
-                'checkout'
+                'checkout',
             ]
         )->name('api.accessories.checkout');
-
 
         Route::post(
             '{accessory}/checkin',
             [
                 Api\AccessoriesController::class,
-                'checkin'
+                'checkin',
             ]
         )->name('api.accessories.checkin');
 
@@ -138,11 +305,29 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\AccessoriesController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.accessories.selectlist');
 
+        Route::post('{id}/restore',
+            [Api\AccessoriesController::class, 'restore']
+        )->where('id', '[0-9]+')->name('api.accessories.restore');
 
+        Route::post('{accessory}/unarchive',
+            [Api\AccessoriesController::class, 'unarchive']
+        )->where('accessory', '[0-9]+')->name('api.accessories.unarchive');
+
+        Route::post('bulkedit',
+            [Api\AccessoriesController::class, 'bulkEdit']
+        )->name('api.accessories.bulkedit');
+
+        Route::post('bulkdelete',
+            [Api\AccessoriesController::class, 'bulkDestroy']
+        )->name('api.accessories.bulkdelete');
+
+        Route::post('bulkrestore',
+            [Api\AccessoriesController::class, 'bulkRestore']
+        )->name('api.accessories.bulkrestore');
 
     }); // end accessories group
 
@@ -171,7 +356,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{item_type}/selectlist',
             [
                 Api\CategoriesController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.categories.selectlist');
 
@@ -202,7 +387,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\CompaniesController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.companies.selectlist');
 
@@ -224,7 +409,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end companies API routes
 
-
     /**
      * Departments API routes
      */
@@ -234,7 +418,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\DepartmentsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.departments.selectlist');
 
@@ -256,7 +440,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end departments API routes
 
-
     /**
      * Components API routes
      */
@@ -266,7 +449,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\ComponentsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.components.selectlist');
 
@@ -274,16 +457,36 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{component}/assets',
             [
                 Api\ComponentsController::class,
-                'getAssets'
+                'getAssets',
             ]
         )->name('api.components.assets');
+
+        Route::post('{id}/restore',
+            [Api\ComponentsController::class, 'restore']
+        )->where('id', '[0-9]+')->name('api.components.restore');
+
+        Route::post('{component}/unarchive',
+            [Api\ComponentsController::class, 'unarchive']
+        )->where('component', '[0-9]+')->name('api.components.unarchive');
+
+        Route::post('bulkedit',
+            [Api\ComponentsController::class, 'bulkEdit']
+        )->name('api.components.bulkedit');
+
+        Route::post('bulkdelete',
+            [Api\ComponentsController::class, 'bulkDestroy']
+        )->name('api.components.bulkdelete');
+
+        Route::post('bulkrestore',
+            [Api\ComponentsController::class, 'bulkRestore']
+        )->name('api.components.bulkrestore');
 
     });
     Route::post(
         'components/{id}/checkin',
         [
             Api\ComponentsController::class,
-            'checkin'
+            'checkin',
         ]
     )->name('api.components.checkin');
 
@@ -291,10 +494,9 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         'components/{id}/checkout',
         [
             Api\ComponentsController::class,
-            'checkout'
+            'checkout',
         ]
     )->name('api.components.checkout');
-
 
     Route::resource(
         'components',
@@ -312,7 +514,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end components API routes
 
-
     /**
      * Consumables API routes
      */
@@ -322,7 +523,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\ConsumablesController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.consumables.selectlist');
 
@@ -330,21 +531,55 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{id}/users',
             [
                 Api\ConsumablesController::class,
-                'getDataView'
+                'getDataView',
             ]
         )->name('api.consumables.show.users');
-
 
         Route::post(
             '{consumable}/checkout',
             [
                 Api\ConsumablesController::class,
-                'checkout'
+                'checkout',
             ]
         )->name('api.consumables.checkout');
 
-    });
+        Route::post('{consumable}/adjust-quantity',
+            [
+                Api\ConsumablesController::class,
+                'adjustQuantity',
+            ]
+        )->name('api.consumables.adjust-quantity');
 
+        Route::post('{id}/restore',
+            [Api\ConsumablesController::class, 'restore']
+        )->where('id', '[0-9]+')->name('api.consumables.restore');
+
+        Route::post('{consumable}/unarchive',
+            [Api\ConsumablesController::class, 'unarchive']
+        )->where('consumable', '[0-9]+')->name('api.consumables.unarchive');
+
+        Route::post('{consumable}/consume/{assignment}',
+            [Api\ConsumablesController::class, 'consume']
+        )->where(['consumable' => '[0-9]+', 'assignment' => '[0-9]+'])
+            ->name('api.consumables.consume');
+
+        Route::post('bulkconsume',
+            [Api\ConsumablesController::class, 'bulkConsume']
+        )->name('api.consumables.bulkconsume');
+
+        Route::post('bulkedit',
+            [Api\ConsumablesController::class, 'bulkEdit']
+        )->name('api.consumables.bulkedit');
+
+        Route::post('bulkdelete',
+            [Api\ConsumablesController::class, 'bulkDestroy']
+        )->name('api.consumables.bulkdelete');
+
+        Route::post('bulkrestore',
+            [Api\ConsumablesController::class, 'bulkRestore']
+        )->name('api.consumables.bulkrestore');
+
+    });
 
     Route::resource(
         'consumables',
@@ -361,8 +596,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'parameters' => ['consumable' => 'consumable_id'],
         ]
     ); // end consumables API routes
-
-
 
     /**
      * Depreciations API routes
@@ -383,16 +616,13 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end depreciations API routes
 
-
     Route::get(
         'reports/depreciation',
         [
             Api\AssetsController::class,
-            'index'
+            'index',
         ]
     )->name('api.depreciation-report.index');
-
-
 
     /**
      * Fields API routes
@@ -403,7 +633,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'fieldsets/{id}/order',
             [
                 Api\CustomFieldsController::class,
-                'postReorder'
+                'postReorder',
             ]
         )->name('api.customfields.order');
 
@@ -411,7 +641,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{field}/associate',
             [
                 Api\CustomFieldsController::class,
-                'associate'
+                'associate',
             ]
         )->name('api.customfields.associate');
 
@@ -419,7 +649,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{field}/disassociate',
             [
                 Api\CustomFieldsController::class,
-                'disassociate'
+                'disassociate',
             ]
         )->name('api.customfields.disassociate');
     });
@@ -428,14 +658,13 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         'fields',
         Api\CustomFieldsController::class,
         [
-            'names' =>
-                [
-                    'index' => 'api.customfields.index',
-                    'show' => 'api.customfields.show',
-                    'update' => 'api.customfields.update',
-                    'store' => 'api.customfields.store',
-                    'destroy' => 'api.customfields.destroy',
-                ],
+            'names' => [
+                'index' => 'api.customfields.index',
+                'show' => 'api.customfields.show',
+                'update' => 'api.customfields.update',
+                'store' => 'api.customfields.store',
+                'destroy' => 'api.customfields.destroy',
+            ],
             'except' => ['create', 'edit'],
             'parameters' => ['field' => 'field_id'],
         ]
@@ -450,7 +679,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{fieldset}/fields',
             [
                 Api\CustomFieldsetsController::class,
-                'fields'
+                'fields',
             ]
         )->name('api.fieldsets.fields');
 
@@ -458,7 +687,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{fieldset}/fields/{model}',
             [
                 Api\CustomFieldsetsController::class,
-                'fieldsWithDefaultValues'
+                'fieldsWithDefaultValues',
             ]
         )->name('api.fieldsets.fields-with-default-value');
 
@@ -480,15 +709,21 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end custom fieldsets API routes
 
-
-
     /**
      * Groups API routes
      */
-    Route::get('groups/selectlist', [Api\GroupsController::class, 'selectlist'])
-    ->name('api.groups.selectlist');
-    Route::resource(
-        'groups',
+    Route::group(['prefix' => 'groups'], function () {
+
+        Route::get('selectlist',
+            [
+                Api\GroupsController::class,
+                'selectlist',
+            ]
+        )->name('api.groups.selectlist');
+
+    });
+
+    Route::resource('groups',
         Api\GroupsController::class,
         [
             'names' => [
@@ -503,7 +738,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end groups API routes
 
-
     /**
      * Assets API routes
      */
@@ -513,15 +747,15 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\AssetsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('assets.selectlist');
 
         Route::get(
-            '{asset_id}/licenses',
+            '{asset}/licenses',
             [
                 Api\AssetsController::class,
-                'licenses'
+                'licenses',
             ]
         )->name('api.assets.licenselist');
 
@@ -529,7 +763,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'bytag/{tag}',
             [
                 Api\AssetsController::class,
-                'showByTag'
+                'showByTag',
             ]
         )->name('assets.show.bytag');
 
@@ -537,7 +771,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'bytag/{any}',
             [
                 Api\AssetsController::class,
-                'showByTag'
+                'showByTag',
             ]
         )->name('api.assets.show.bytag')
             ->where('any', '.*');
@@ -546,7 +780,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'bytag/{any}/checkout',
             [
                 Api\AssetsController::class,
-                'checkoutByTag'
+                'checkoutByTag',
             ]
         )->name('api.assets.checkout.bytag');
 
@@ -554,7 +788,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'bytag/{any}/checkin',
             [
                 Api\AssetsController::class,
-                'checkinbytag'
+                'checkinbytag',
             ]
         )->name('api.asset.checkinbytagPath');
 
@@ -562,7 +796,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'checkinbytag',
             [
                 Api\AssetsController::class,
-                'checkinbytag'
+                'checkinbytag',
             ]
         )->name('api.asset.checkinbytag');
 
@@ -570,41 +804,36 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'byserial/{any}',
             [
                 Api\AssetsController::class,
-                'showBySerial'
+                'showBySerial',
             ]
         )->name('api.assets.show.byserial')
             ->where('any', '.*');
-
-
-
 
         // This gets the "due or overdue" API endpoints for audit/audits and checkins
         Route::get(
             '{action}/{upcoming_status}',
             [
                 Api\AssetsController::class,
-                'index'
+                'index',
             ]
         )->name('api.assets.list-upcoming')
             ->where(['action' => 'audit|audits|checkins', 'upcoming_status' => 'due|overdue|due-or-overdue']);
-
 
         // Legacy URL for audit
         Route::post(
             'audit',
             [
                 Api\AssetsController::class,
-                'audit'
+                'audit',
             ]
         )->name('api.asset.audit.legacy');
-
 
         // Newer url for audit
         Route::post(
             '{asset}/audit',
             [
                 Api\AssetsController::class,
-                'audit'
+                'audit',
             ]
         )->name('api.asset.audit');
 
@@ -612,7 +841,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{id}/checkin',
             [
                 Api\AssetsController::class,
-                'checkin'
+                'checkin',
             ]
         )->name('api.asset.checkin');
 
@@ -620,7 +849,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{id}/checkout',
             [
                 Api\AssetsController::class,
-                'checkout'
+                'checkout',
             ]
         )->name('api.asset.checkout');
 
@@ -628,17 +857,16 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{asset_id}/restore',
             [
                 Api\AssetsController::class,
-                'restore'
+                'restore',
             ]
         )->name('api.assets.restore');
-
 
         /** Begin assigned routes */
         Route::get(
             '{asset}/assigned/assets',
             [
                 Api\AssetsController::class,
-                'assignedAssets'
+                'assignedAssets',
             ]
         )->name('api.assets.assigned_assets');
 
@@ -646,15 +874,11 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{asset}/assigned/accessories',
             [
                 Api\AssetsController::class,
-                'assignedAccessories'
+                'assignedAccessories',
             ]
         )->name('api.assets.assigned_accessories');
         /** End assigned routes */
-
     });
-
-
-
 
     // pulling this out of resource route group to begin normalizing for route-model binding.
     // this would probably keep working with the resource route group, but the general practice is for
@@ -680,6 +904,24 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
     ); // end assets API routes
 
     /**
+     * Unified calendar events API. Reads from the calendar_events
+     * index (populated by every HasCalendarEvents source model)
+     * and hydrates titles / urls / colors live from the source.
+     */
+    Route::get('/calendar/events',
+        [Api\CalendarEventsController::class, 'index']
+    )->name('api.calendar.events');
+
+    /**
+     * Low-stock unified endpoint for the dashboard widget. Delegates to
+     * Helper::checkLowInventory so this and the top-nav alert bell
+     * share a single source of truth.
+     */
+    Route::get('/low-stock',
+        [Api\LowStockController::class, 'index']
+    )->name('api.low-stock.index');
+
+    /**
      * Asset maintenances API routes
      */
     Route::resource(
@@ -698,6 +940,29 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end assets API routes
 
+    /**
+     * Maintenance types API routes
+     */
+    Route::get('maintenance-types/selectlist',
+        [
+            Api\MaintenanceTypesController::class,
+            'selectlist',
+        ]
+    )->name('api.maintenance-types.selectlist');
+
+    Route::resource('maintenance-types',
+        Api\MaintenanceTypesController::class,
+        ['names' => [
+            'index' => 'api.maintenance-types.index',
+            'show' => 'api.maintenance-types.show',
+            'store' => 'api.maintenance-types.store',
+            'update' => 'api.maintenance-types.update',
+            'destroy' => 'api.maintenance-types.destroy',
+        ],
+            'except' => ['create', 'edit'],
+            'parameters' => ['maintenance-type' => 'maintenanceType'],
+        ]
+    );
 
     /**
      * Imports API routes
@@ -708,7 +973,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'process/{import}',
             [
                 Api\ImportController::class,
-                'process'
+                'process',
             ]
         )->name('api.imports.importFile');
 
@@ -730,7 +995,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end imports API routes
 
-
     /**
      * Labels API routes
      */
@@ -751,7 +1015,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\LicensesController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.licenses.selectlist');
 
@@ -773,7 +1037,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     );
 
-
     Route::resource(
         'licenses.seats',
         Api\LicenseSeatsController::class,
@@ -788,7 +1051,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end license API routes
 
-
     /**
      * Locations API routes
      */
@@ -798,7 +1060,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\LocationsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.locations.selectlist');
 
@@ -807,20 +1069,18 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{location}/users',
             [
                 Api\LocationsController::class,
-                'getDataViewUsers'
+                'getDataViewUsers',
             ]
         )->name('api.locations.viewusers');
-
 
         // Get list of assets with a default location
         Route::get(
             '{location}/assets',
             [
                 Api\LocationsController::class,
-                'assets'
+                'assets',
             ]
         )->name('api.locations.viewassets');
-
 
         // Add a comment here, you moron
         /** Begin assigned routes */
@@ -828,7 +1088,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{location}/assigned/assets',
             [
                 Api\LocationsController::class,
-                'assignedAssets'
+                'assignedAssets',
             ]
         )->name('api.locations.assigned_assets');
 
@@ -836,7 +1096,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{location}/assigned/accessories',
             [
                 Api\LocationsController::class,
-                'assignedAccessories'
+                'assignedAccessories',
             ]
         )->name('api.locations.assigned_accessories');
         /** End assigned routes */
@@ -858,7 +1118,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end locations API routes
 
-
     /**
      * Manufacturers API routes
      */
@@ -868,7 +1127,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\ManufacturersController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.manufacturers.selectlist');
 
@@ -876,7 +1135,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{id}/restore',
             [
                 Api\ManufacturersController::class,
-                'restore'
+                'restore',
             ]
         )->name('api.manufacturers.restore');
 
@@ -898,7 +1157,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end  manufacturers API routes
 
-
     /**
      * Asset models API routes
      */
@@ -908,26 +1166,23 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\AssetModelsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.models.selectlist');
 
-        Route::get(
-            'assets',
+        Route::get('{id}/assets',
             [
                 Api\AssetModelsController::class,
-                'assets'
+                'assets',
             ]
         )->name('api.models.assets');
 
-        Route::post(
-            '{id}/restore',
+        Route::post('{id}/restore',
             [
                 Api\AssetModelsController::class,
-                'restore'
+                'restore',
             ]
         )->name('api.models.restore');
-
     });
 
     Route::resource(
@@ -949,7 +1204,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
     /**
      * PredefinedFilter API routes
      */
-    //Route::middleware('auth:api')->group(function () {
+    // Route::middleware('auth:api')->group(function () {
 
     Route::middleware('auth:api')->prefix('predefinedFilters')->group(function () {
         Route::get('/', [PredefinedFilterController::class, 'index'])
@@ -967,23 +1222,23 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         Route::put('/{id}', [PredefinedFilterController::class, 'update'])
             ->name('api.predefined-filters.update');
 
-            Route::put('predefinedFilters/{id}/sync-permissions', [PredefinedFilterController::class,'syncPermissionGroups'])
-                ->name('api.predefined-filters.sync-permissions');
+        Route::put('predefinedFilters/{id}/sync-permissions', [PredefinedFilterController::class, 'syncPermissionGroups'])
+            ->name('api.predefined-filters.sync-permissions');
 
-            Route::delete('/{id}', [PredefinedFilterController::class,'destroy'])
-                ->name('api.predefined-filters.destroy');
-        }); // end predefinedFilters API routes
+        Route::delete('/{id}', [PredefinedFilterController::class, 'destroy'])
+            ->name('api.predefined-filters.destroy');
+    }); // end predefinedFilters API routes
 
     /**
      * Settings API routes
      */
-    Route::group(['middleware' => ['auth', 'authorize:superuser'], 'prefix' => 'settings'], function () {
+    Route::group(['middleware' => ['auth', 'can:superuser'], 'prefix' => 'settings'], function () {
 
         Route::get(
             'ldaptest',
             [
                 Api\SettingsController::class,
-                'ldaptest'
+                'ldaptest',
             ]
         )->name('api.settings.ldaptest');
 
@@ -991,7 +1246,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'purge_barcodes',
             [
                 Api\SettingsController::class,
-                'purgeBarcodes'
+                'purgeBarcodes',
             ]
         )->name('api.settings.purgebarcodes');
 
@@ -999,7 +1254,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'login-attempts',
             [
                 Api\SettingsController::class,
-                'showLoginAttempts'
+                'showLoginAttempts',
             ]
         )->name('api.settings.login_attempts');
 
@@ -1007,7 +1262,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'ldaptestlogin',
             [
                 Api\SettingsController::class,
-                'ldaptestlogin'
+                'ldaptestlogin',
             ]
         )->name('api.settings.ldaptestlogin');
 
@@ -1015,7 +1270,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'slacktest',
             [
                 Api\SettingsController::class,
-                'slacktest'
+                'slacktest',
             ]
         )->name('api.settings.slacktest');
 
@@ -1023,7 +1278,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'mailtest',
             [
                 Api\SettingsController::class,
-                'ajaxTestEmail'
+                'ajaxTestEmail',
             ]
         )->name('api.settings.mailtest');
 
@@ -1031,7 +1286,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'backups',
             [
                 Api\SettingsController::class,
-                'listBackups'
+                'listBackups',
             ]
         )->name('api.settings.backups.index');
 
@@ -1039,7 +1294,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'backups/download/latest',
             [
                 Api\SettingsController::class,
-                'downloadLatestBackup'
+                'downloadLatestBackup',
             ]
         )->name('api.settings.backups.latest');
 
@@ -1047,7 +1302,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'backups/download/{file}',
             [
                 Api\SettingsController::class,
-                'downloadBackup'
+                'downloadBackup',
             ]
         )->name('api.settings.backups.download');
 
@@ -1067,6 +1322,26 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end settings API
 
+    /**
+     * Saved searches API routes. Private-only CRUD for v1. Each
+     * authenticated user manages their own named filter-presets per
+     * listing table.
+     */
+    Route::get('saved-searches',
+        [Api\SavedSearchesController::class, 'index']
+    )->name('api.saved-searches.index');
+
+    Route::post('saved-searches',
+        [Api\SavedSearchesController::class, 'store']
+    )->name('api.saved-searches.store');
+
+    Route::put('saved-searches/{savedSearch}',
+        [Api\SavedSearchesController::class, 'update']
+    )->name('api.saved-searches.update');
+
+    Route::delete('saved-searches/{savedSearch}',
+        [Api\SavedSearchesController::class, 'destroy']
+    )->name('api.saved-searches.destroy');
 
     /**
      * Status labels API routes
@@ -1077,7 +1352,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\StatuslabelsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.statuslabels.selectlist');
 
@@ -1085,7 +1360,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'assets/name',
             [
                 Api\StatuslabelsController::class,
-                'getAssetCountByStatuslabel'
+                'getAssetCountByStatuslabel',
             ]
         )->name('api.statuslabels.assets.byname');
 
@@ -1093,7 +1368,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'assets/type',
             [
                 Api\StatuslabelsController::class,
-                'getAssetCountByMetaStatus'
+                'getAssetCountByMetaStatus',
             ]
         )->name('api.statuslabels.assets.bytype');
 
@@ -1101,7 +1376,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{id}/assetlist',
             [
                 Api\StatuslabelsController::class,
-                'assets'
+                'assets',
             ]
         )->name('api.statuslabels.assets');
 
@@ -1109,7 +1384,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{statuslabel}/deployable',
             [
                 Api\StatuslabelsController::class,
-                'checkIfDeployable'
+                'checkIfDeployable',
             ]
         )->name('api.statuslabels.deployable');
 
@@ -1117,7 +1392,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\StatuslabelsController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.statuslabels.selectlist');
 
@@ -1139,7 +1414,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end status labels API routes
 
-
     /**
      * Suppliers API routes
      */
@@ -1149,7 +1423,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\SuppliersController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.suppliers.selectlist');
 
@@ -1171,8 +1445,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end suppliers API routes
 
-
-
     /**
      * Users API routes
      */
@@ -1182,7 +1454,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'selectlist',
             [
                 Api\UsersController::class,
-                'selectlist'
+                'selectlist',
             ]
         )->name('api.users.selectlist');
 
@@ -1190,7 +1462,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'two_factor_reset',
             [
                 Api\UsersController::class,
-                'postTwoFactorReset'
+                'postTwoFactorReset',
             ]
         )->name('api.users.two_factor_reset');
 
@@ -1198,7 +1470,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'me',
             [
                 Api\UsersController::class,
-                'getCurrentUserInfo'
+                'getCurrentUserInfo',
             ]
         )->name('api.users.me');
 
@@ -1206,16 +1478,15 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{user}/eulas',
             [
                 Api\UsersController::class,
-                'eulas'
+                'eulas',
             ]
         )->name('api.user.eulas');
-
 
         Route::get(
             'list/{status?}',
             [
                 Api\UsersController::class,
-                'getDatatable'
+                'getDatatable',
             ]
         )->name('api.users.list');
 
@@ -1223,7 +1494,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{user}/assets',
             [
                 Api\UsersController::class,
-                'assets'
+                'assets',
             ]
         )->name('api.users.assetlist');
 
@@ -1231,7 +1502,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{user}/email',
             [
                 Api\UsersController::class,
-                'emailAssetList'
+                'emailAssetList',
             ]
         )->name('api.users.email_assets');
 
@@ -1239,24 +1510,29 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             '{user}/accessories',
             [
                 Api\UsersController::class,
-                'accessories'
+                'accessories',
             ]
         )->name('api.users.accessorieslist');
 
-        Route::get(
-            '{user}/licenses',
+        Route::get('{user}/consumables',
             [
                 Api\UsersController::class,
-                'licenses'
+                'consumables',
+            ]
+        )->name('api.users.consumableslist');
+
+        Route::get('{user}/licenses',
+            [
+                Api\UsersController::class,
+                'licenses',
             ]
         )->name('api.users.licenselist');
-
 
         Route::post(
             '{user}/restore',
             [
                 Api\UsersController::class,
-                'restore'
+                'restore',
             ]
         )->name('api.users.restore');
 
@@ -1278,7 +1554,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end users API routes
 
-
     /**
      * Kits API routes
      */
@@ -1298,7 +1573,6 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         ]
     ); // end kits API routes
 
-
     Route::group(['prefix' => 'kits/{kit_id}'], function () {
 
         // kit licenses
@@ -1306,7 +1580,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'licenses',
             [
                 Api\PredefinedKitsController::class,
-                'indexLicenses'
+                'indexLicenses',
             ]
         )->name('api.kits.licenses.index');
 
@@ -1314,7 +1588,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'licenses',
             [
                 Api\PredefinedKitsController::class,
-                'storeLicense'
+                'storeLicense',
             ]
         )->name('api.kits.licenses.store');
 
@@ -1322,7 +1596,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'licenses/{license_id}',
             [
                 Api\PredefinedKitsController::class,
-                'updateLicense'
+                'updateLicense',
             ]
         )->name('api.kits.licenses.update');
 
@@ -1330,17 +1604,16 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'licenses/{license_id}',
             [
                 Api\PredefinedKitsController::class,
-                'detachLicense'
+                'detachLicense',
             ]
         )->name('api.kits.licenses.destroy');
-
 
         // kit models
         Route::get(
             'models',
             [
                 Api\PredefinedKitsController::class,
-                'indexModels'
+                'indexModels',
             ]
         )->name('api.kits.models.index');
 
@@ -1348,7 +1621,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'models',
             [
                 Api\PredefinedKitsController::class,
-                'storeModel'
+                'storeModel',
             ]
         )->name('api.kits.models.store');
 
@@ -1356,7 +1629,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'models/{model_id}',
             [
                 Api\PredefinedKitsController::class,
-                'updateModels'
+                'updateModel',
             ]
         )->name('api.kits.models.update');
 
@@ -1364,7 +1637,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'models/{model_id}',
             [
                 Api\PredefinedKitsController::class,
-                'detachModels'
+                'detachModel',
             ]
         )->name('api.kits.models.destroy');
 
@@ -1373,7 +1646,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'accessories',
             [
                 Api\PredefinedKitsController::class,
-                'indexAccessories'
+                'indexAccessories',
             ]
         )->name('api.kits.accessories.index');
 
@@ -1381,7 +1654,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'accessories',
             [
                 Api\PredefinedKitsController::class,
-                'storeAccessory'
+                'storeAccessory',
             ]
         )->name('api.kits.accessories.store');
 
@@ -1389,7 +1662,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'accessories/{accessory_id}',
             [
                 Api\PredefinedKitsController::class,
-                'updateAccessory'
+                'updateAccessory',
             ]
         )->name('api.kits.accessories.update');
 
@@ -1397,7 +1670,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'accessories/{accessory_id}',
             [
                 Api\PredefinedKitsController::class,
-                'detachAccessory'
+                'detachAccessory',
             ]
         )->name('api.kits.accessories.destroy');
 
@@ -1406,7 +1679,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'consumables',
             [
                 Api\PredefinedKitsController::class,
-                'indexConsumables'
+                'indexConsumables',
             ]
         )->name('api.kits.consumables.index');
 
@@ -1414,7 +1687,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'consumables',
             [
                 Api\PredefinedKitsController::class,
-                'storeConsumable'
+                'storeConsumable',
             ]
         )->name('api.kits.consumables.store');
 
@@ -1422,7 +1695,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'consumables/{consumable_id}',
             [
                 Api\PredefinedKitsController::class,
-                'updateConsumable'
+                'updateConsumable',
             ]
         )->name('api.kits.consumables.update');
 
@@ -1430,45 +1703,74 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             'consumables/{consumable_id}',
             [
                 Api\PredefinedKitsController::class,
-                'detachConsumable'
+                'detachConsumable',
             ]
         )->name('api.kits.consumables.destroy');
 
     }); // end consumable routes
 
-
     /**
      * Reports API routes
      */
-
     Route::group(['prefix' => 'reports'], function () {
 
         Route::get(
             'activity',
             [
                 Api\ReportsController::class,
-                'index'
+                'index',
             ]
         )->name('api.activity.index');
     }); // end reports api routes
 
+    /**
+     * Dashboard widget API routes.
+     */
+    Route::group(['prefix' => 'dashboard'], function () {
 
+        Route::get('activity',
+            [
+                Api\DashboardController::class,
+                'activity',
+            ]
+        )->name('api.dashboard.activity');
+
+        Route::get('categories',
+            [
+                Api\DashboardController::class,
+                'categories',
+            ]
+        )->name('api.dashboard.categories');
+
+        Route::get('companies',
+            [
+                Api\DashboardController::class,
+                'companies',
+            ]
+        )->name('api.dashboard.companies');
+
+        Route::get('locations',
+            [
+                Api\DashboardController::class,
+                'locations',
+            ]
+        )->name('api.dashboard.locations');
+
+    }); // end dashboard widget api routes
 
     /**
      * Version API routes
      */
-
     Route::get('/version', function () {
         return response()->json(
             [
                 'version' => config('version.app_version'),
                 'build_version' => config('version.build_version'),
                 'hash_version' => config('version.hash_version'),
-                'full_version' => config('version.full_app_version')
+                'full_version' => config('version.full_app_version'),
             ]
         );
     }); // end version api routes
-
 
     Route::fallback(function () {
         return response()->json(
@@ -1486,7 +1788,7 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
      */
     Route::post('hardware/labels', [
         Api\AssetsController::class,
-        'getLabels'
+        'getLabels',
     ])->name('api.assets.labels');
     // end generate label routes
 
@@ -1499,38 +1801,48 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         '{object_type}/{id}/files',
         [
             Api\UploadedFilesController::class,
-            'index'
+            'index',
         ]
     )->name('api.files.index')
-        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components']);
+        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components|maintenances']);
 
     // Get a file
     Route::get(
         '{object_type}/{id}/files/{file_id}',
         [
             Api\UploadedFilesController::class,
-            'show'
+            'show',
         ]
     )->name('api.files.show')
-        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components']);
+        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components|maintenances']);
 
     // Upload files(s)
     Route::post(
         '{object_type}/{id}/files',
         [
             Api\UploadedFilesController::class,
-            'store'
+            'store',
         ]
     )->name('api.files.store')
-        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components']);
+        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components|maintenances']);
 
     // Delete files(s)
     Route::delete(
         '{object_type}/{id}/files/{file_id}/delete',
         [
             Api\UploadedFilesController::class,
-            'destroy'
+            'destroy',
         ]
     )->name('api.files.destroy')
-        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components']);
+        ->where(['object_type' => 'assets|hardware|models|users|locations|accessories|consumables|licenses|components|maintenances']);
 }); // end API routes
+/*
+|--------------------------------------------------------------------------
+| API Routes
+|--------------------------------------------------------------------------
+|
+| Here is where you can register API routes for your application. These
+| routes are loaded by the RouteServiceProvider within a group which
+| is assigned the "api" middleware group. Enjoy building your API!
+|
+*/

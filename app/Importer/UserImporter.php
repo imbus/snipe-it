@@ -99,7 +99,7 @@ class UserImporter extends ItemImporter
         $this->setItemFromCsvIfPresent($row, 'zip');
         $this->setItemFromCsvIfPresent($row, 'employee_num');
         $this->setItemFromCsvIfPresent($row, 'notes');
-        $this->setItemFromCsvIfPresent($row, 'avatar');
+        $this->sanitizeAvatarFromCsv($row);
         $this->setItemFromCsvIfPresent($row, 'scim_externalid');
         $this->setItemFromCsvIfPresent($row, 'locale');
         $this->setItemFromCsvIfPresent($row, 'ldap_import');
@@ -142,14 +142,43 @@ class UserImporter extends ItemImporter
     }
 
     /**
-     * Override the base sanitize to skip the reject-empty pass. See handle()
-     * above for the matching item-population.
-     *
-     * @SuppressWarnings(PHPMD.UnusedFormalParameter)
+     * Store the imported avatar cell defensively. Local filenames are reduced
+     * to their basename, mirroring how AssetImporter and AccessoryImporter
+     * treat their `image` column. Absolute http(s) URLs are preserved so
+     * OAuth-sourced avatars (Google, Microsoft, Gravatar) still render
+     * correctly when a user record is re-imported, but a URL carrying a
+     * `..` segment in its path is rejected.
      */
-    protected function sanitizeItemForStoring($model, $updating = false)
+    private function sanitizeAvatarFromCsv(array $row): void
     {
-        return collect($this->item)->only($model->getFillable())->toArray();
+        if (! $this->csvRowHas($row, 'avatar')) {
+            return;
+        }
+
+        $raw = (string) $this->findCsvMatch($row, 'avatar');
+
+        if ($raw === '') {
+            $this->item['avatar'] = null;
+
+            return;
+        }
+
+        if (preg_match('#^https?://#i', $raw) === 1) {
+            $parsed = parse_url($raw);
+            $path = is_array($parsed) ? ($parsed['path'] ?? '') : '';
+
+            if (!is_array($parsed) || empty($parsed['host']) || str_contains($path, '..')) {
+                $this->item['avatar'] = null;
+
+                return;
+            }
+
+            $this->item['avatar'] = $raw;
+
+            return;
+        }
+
+        $this->item['avatar'] = basename($raw);
     }
 
     /**
@@ -273,9 +302,13 @@ class UserImporter extends ItemImporter
             $user->save();
 
             // Sync company pivot when companies were specified in this row.
+            // GHSA-wwp4-qx8p-62g8: route through the FMCS-safe helper so a
+            // scoped operator running the interactive importer cannot strip
+            // the target's memberships in companies the operator cannot see.
+            // The helper short-circuits to a raw sync when the editor is
+            // null (CLI-run importer), superuser, or FMCS is off.
             if (! empty($companyIds)) {
-                $user->companies()->sync($companyIds);
-                $user->syncLegacyCompanyIdMirror();
+                $user->syncCompaniesPreservingInvisibleTo(Auth::user(), $companyIds);
             }
 
             // Update the location of any assets checked out to this user
@@ -351,11 +384,16 @@ class UserImporter extends ItemImporter
             $this->recordCreated();
 
             // Sync all resolved companies to the pivot. For single-company rows the
-            // User::created event already added company_id; sync() here is idempotent
+            // User::created event already added company_id, and sync here is idempotent
             // for that case and adds any additional companies for multi-company rows.
+            // GHSA-wwp4-qx8p-62g8: same reasoning as the update branch above.
+            // Route through the FMCS-safe helper so a scoped operator running
+            // the interactive importer cannot strip the target's memberships
+            // in companies the operator cannot see. Helper short-circuits to
+            // a raw sync when the editor is null (CLI), superuser, or FMCS
+            // is off.
             if (! empty($companyIds)) {
-                $user->companies()->sync($companyIds);
-                $user->syncLegacyCompanyIdMirror();
+                $user->syncCompaniesPreservingInvisibleTo(Auth::user(), $companyIds);
             }
 
             if (($user->email) && ($user->activated == '1')) {

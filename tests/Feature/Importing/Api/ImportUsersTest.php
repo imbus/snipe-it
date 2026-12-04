@@ -45,7 +45,7 @@ class ImportUsersTest extends ImportDataTestCase implements TestsPermissionsRequ
     {
         $this->actingAsForApi(User::factory()->canImport()->create());
 
-        $import = Import::factory()->users()->create();
+        $import = Import::factory()->users()->withStubFile()->create();
 
         $this->importFileResponse(['import' => $import->id])->assertOk();
     }
@@ -576,5 +576,110 @@ class ImportUsersTest extends ImportDataTestCase implements TestsPermissionsRequ
         $newUser = User::query()->where('username', $row['username'])->sole();
 
         $this->assertEquals("{$row['firstName']} {$row['lastName']}", $newUser->display_name);
+    }
+    
+    #[Test]
+    public function import_reduces_avatar_path_traversal_to_basename(): void
+    {
+        $importFileBuilder = ImportFileBuilder::new(['avatar' => '../barcodes/target.png']);
+        $row = $importFileBuilder->firstRow();
+        $import = Import::factory()->users()->create(['file_path' => $importFileBuilder->saveToImportsDirectory()]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->importFileResponse(['import' => $import->id])->assertOk();
+
+        $newUser = User::query()->where('username', $row['username'])->sole();
+
+        $this->assertSame('target.png', $newUser->avatar);
+    }
+
+    /**
+     * Bare local filenames pass through untouched (basename of a bare
+     * name returns the same string), so importing a user with a
+     * pre-existing avatar filename does not corrupt the reference.
+     */
+    #[Test]
+    public function import_preserves_bare_avatar_filename(): void
+    {
+        $importFileBuilder = ImportFileBuilder::new(['avatar' => 'user-42-avatar.png']);
+        $row = $importFileBuilder->firstRow();
+        $import = Import::factory()->users()->create(['file_path' => $importFileBuilder->saveToImportsDirectory()]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->importFileResponse(['import' => $import->id])->assertOk();
+
+        $newUser = User::query()->where('username', $row['username'])->sole();
+
+        $this->assertSame('user-42-avatar.png', $newUser->avatar);
+    }
+
+    /**
+     * OAuth-sourced avatars (Google, Microsoft, Gravatar) arrive as
+     * absolute http(s) URLs and must be preserved verbatim. A naive
+     * basename() applied unconditionally would strip the scheme and host,
+     * leaving a value the display path then treats as a local filename
+     * and fails to render.
+     */
+    #[Test]
+    public function import_preserves_avatar_url_verbatim(): void
+    {
+        $avatarUrl = 'https://lh3.googleusercontent.com/a/ACg8ocKexampleAvatarPathSegment';
+        $importFileBuilder = ImportFileBuilder::new(['avatar' => $avatarUrl]);
+        $row = $importFileBuilder->firstRow();
+        $import = Import::factory()->users()->create(['file_path' => $importFileBuilder->saveToImportsDirectory()]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->importFileResponse(['import' => $import->id])->assertOk();
+
+        $newUser = User::query()->where('username', $row['username'])->sole();
+
+        $this->assertSame($avatarUrl, $newUser->avatar);
+    }
+
+    /**
+     * Empty avatar cell on import clears the DB value (present-but-empty
+     * semantics that every other importer field uses).
+     */
+    #[Test]
+    public function import_with_empty_avatar_cell_clears_the_column(): void
+    {
+        $user = User::factory()->create(['avatar' => 'user-42-avatar.png']);
+        $importFileBuilder = ImportFileBuilder::new([
+            'username' => $user->username,
+            'avatar' => '',
+        ]);
+        $import = Import::factory()->users()->create(['file_path' => $importFileBuilder->saveToImportsDirectory()]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->importFileResponse(['import' => $import->id, 'import-update' => true])->assertOk();
+
+        $this->assertNull($user->fresh()->avatar);
+    }
+
+    /**
+     * GHSA-fr6v-rhmg-9h3p regression coverage: the previous CSV-avatar
+     * sanitizer applied basename() only to non-URL cells, so a cell like
+     * `https://x/../../../barcodes/target.png` persisted verbatim and
+     * BulkDelete / Purge composed it into a Flysystem key that normalized
+     * past the `avatars/` prefix, deleting files elsewhere on the public
+     * disk. The sanitizer now parses URL cells and rejects any value
+     * whose path contains a `..` segment. The authoritative URL
+     * short-circuit lives on the delete sink.
+     */
+    #[Test]
+    public function import_rejects_avatar_url_with_traversal_segment(): void
+    {
+        $importFileBuilder = ImportFileBuilder::new([
+            'avatar' => 'https://x/../../../barcodes/target.png',
+        ]);
+        $row = $importFileBuilder->firstRow();
+        $import = Import::factory()->users()->create(['file_path' => $importFileBuilder->saveToImportsDirectory()]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->importFileResponse(['import' => $import->id])->assertOk();
+
+        $newUser = User::query()->where('username', $row['username'])->sole();
+
+        $this->assertNull($newUser->avatar);
     }
 }

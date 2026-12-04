@@ -2,21 +2,25 @@
 
 namespace App\Http\Controllers;
 
+use App\Actions\CheckoutRequests\FulfillCheckoutRequestAction;
+use App\Enums\FileStorage;
 use App\Helpers\Helper;
 use App\Http\Requests\ImageUploadRequest;
 use App\Http\Requests\StoreAssetModelRequest;
-use App\Models\Actionlog;
+use App\Models\Asset;
 use App\Models\AssetModel;
-use App\Models\CustomField;
-use App\Models\SnipeModel;
+use App\Models\CheckoutRequest;
+use App\Models\CompanyableScope;
+use App\Models\CustomFieldDefault;
+use App\Models\CustomFieldset;
+use App\Models\User;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Facades\Validator;
-use Illuminate\Support\MessageBag;
 
 /**
  * This class controls all actions related to asset models for
@@ -28,8 +32,6 @@ use Illuminate\Support\MessageBag;
  */
 class AssetModelsController extends Controller
 {
-    protected MessageBag $validatorErrors;
-
     /**
      * Returns a view that invokes the ajax tables which actually contains
      * the content for the accessories listing, which is generated in getDatatable.
@@ -83,6 +85,9 @@ class AssetModelsController extends Controller
         $model->manufacturer_id = $request->input('manufacturer_id');
         $model->category_id = $request->input('category_id');
         $model->notes = $request->input('notes');
+        $model->mfg_marketing_name = $request->input('mfg_marketing_name');
+        $model->mfg_release_date = $request->input('mfg_release_date');
+        $model->mfg_discontinued_date = $request->input('mfg_discontinued_date');
         $model->created_by = auth()->id();
         $model->requestable = $request->has('requestable');
         $model->require_serial = $request->input('require_serial', 0);
@@ -92,23 +97,27 @@ class AssetModelsController extends Controller
         }
 
         if ($request->has('use_cloned_image')) {
-            $cloned_model_img = AssetModel::select('image')->find($request->input('clone_image_from_id'));
-            if ($cloned_model_img) {
-                $new_image_name = 'clone-'.date('U').'-'.$cloned_model_img->image;
-                $new_image = 'models/'.$new_image_name;
-                Storage::disk('public')->copy('models/'.$cloned_model_img->image, $new_image);
+            // Authorize the source first
+            $cloned = AssetModel::findOrFail($request->input('clone_image_from_id'));
+            $this->authorize('clone', $cloned);
+
+            $source_image = $cloned->image;
+            if ($source_image) {
+                $new_image_name = 'clone-'.date('U').'-'.$source_image;
+                Storage::disk('public')->copy(
+                    FileStorage::Models->publicPath().$source_image,
+                    FileStorage::Models->publicPath().$new_image_name,
+                );
                 $model->image = $new_image_name;
             }
 
         } else {
-            $model = $request->handleImages($model);
+            $request->handleImages($model);
         }
 
         if ($model->save()) {
             if ($this->shouldAddDefaultValues($request->input())) {
-                if (! $this->assignCustomFieldsDefaultValues($model, $request->input('default_values'))) {
-                    return redirect()->back()->withInput()->with('error', trans('admin/custom_fields/message.fieldset_default_value.error'));
-                }
+                CustomFieldDefault::saveFor($model, $model->custom_fieldset, $request->input('default_values'));
             }
 
             return redirect()->route('models.index')->with('success', trans('admin/models/message.create.success'));
@@ -123,8 +132,6 @@ class AssetModelsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @since [v1.0]
-     *
-     * @param  int  $modelId
      */
     public function edit(AssetModel $model): View|RedirectResponse
     {
@@ -143,7 +150,6 @@ class AssetModelsController extends Controller
      * @since [v1.0]
      *
      * @param  ImageUploadRequest  $request
-     * @param  int  $modelId
      *
      * @throws AuthorizationException
      */
@@ -151,7 +157,7 @@ class AssetModelsController extends Controller
     {
         $this->authorize('update', AssetModel::class);
 
-        $model = $request->handleImages($model);
+        $request->handleImages($model);
         $model->depreciation_id = $request->input('depreciation_id');
         $model->eol = $request->input('eol');
         $model->name = $request->input('name');
@@ -160,17 +166,18 @@ class AssetModelsController extends Controller
         $model->manufacturer_id = $request->input('manufacturer_id');
         $model->category_id = $request->input('category_id');
         $model->notes = $request->input('notes');
+        $model->mfg_marketing_name = $request->input('mfg_marketing_name');
+        $model->mfg_release_date = $request->input('mfg_release_date');
+        $model->mfg_discontinued_date = $request->input('mfg_discontinued_date');
         $model->requestable = $request->input('requestable', '0');
         $model->require_serial = $request->input('require_serial', 0);
         $model->fieldset_id = $request->input('fieldset_id');
 
         if ($model->save()) {
-            $this->removeCustomFieldsDefaultValues($model);
-
             if ($this->shouldAddDefaultValues($request->input())) {
-                if (! $this->assignCustomFieldsDefaultValues($model, $request->input('default_values'))) {
-                    return redirect()->back()->withInput()->withErrors($this->validatorErrors);
-                }
+                CustomFieldDefault::saveFor($model, $model->custom_fieldset, $request->input('default_values'));
+            } else {
+                CustomFieldDefault::saveFor($model, null, []);
             }
 
             if ($model->wasChanged('eol')) {
@@ -197,14 +204,12 @@ class AssetModelsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @since [v1.0]
-     *
-     * @param  int  $modelId
      */
     public function destroy(AssetModel $model): RedirectResponse
     {
         $this->authorize('delete', AssetModel::class);
 
-        if ($model->assets()->count() > 0) {
+        if ($model->assets()->withoutGlobalScope(CompanyableScope::class)->count() > 0) {
             // Throw an error that this model is associated with assets
             return redirect()->route('models.index')->with('error', trans('admin/models/message.assoc_users'));
         }
@@ -227,7 +232,13 @@ class AssetModelsController extends Controller
      */
     public function getRestore($id): RedirectResponse
     {
-        $this->authorize('create', AssetModel::class);
+        // Restoring a soft-deleted record is a delete-tier action across the
+        // project (users, locations, manufacturers, assets, and this same
+        // model's API sibling Api\AssetModelsController::restore all
+        // authorize `delete`). The `create` gate was inconsistent and let
+        // an account holding models.create but not models.delete reverse
+        // an admin's soft-delete.
+        $this->authorize('delete', AssetModel::class);
 
         if ($model = AssetModel::withTrashed()->find($id)) {
 
@@ -236,12 +247,8 @@ class AssetModelsController extends Controller
             }
 
             if ($model->restore()) {
-                $logaction = new Actionlog;
-                $logaction->item_type = AssetModel::class;
-                $logaction->item_id = $model->id;
-                $logaction->created_at = date('Y-m-d H:i:s');
-                $logaction->created_by = auth()->id();
-                $logaction->logaction('restore');
+                // The `restore` action_log entry is written by
+                // Loggable during restore, no manual write here.
 
                 // Redirect them to the deleted page if there are more, otherwise the section index
                 $deleted_models = AssetModel::onlyTrashed()->count();
@@ -266,14 +273,12 @@ class AssetModelsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @since [v1.0]
-     *
-     * @param  int  $modelId
      */
     public function show(AssetModel $model): View|RedirectResponse
     {
         $this->authorize('view', AssetModel::class);
 
-        return view('models/view', compact('model'));
+        return view('models/view', ['model' => $model, 'fieldset' => CustomFieldset::find($model->fieldset_id)]);
     }
 
     /**
@@ -282,12 +287,10 @@ class AssetModelsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @since [v1.0]
-     *
-     * @param  int  $modelId
      */
     public function getClone(AssetModel $model): View|RedirectResponse
     {
-        $this->authorize('create', AssetModel::class);
+        $this->authorize('clone', $model);
 
         $cloned_model = clone $model;
         // Preserve the source model's id BEFORE we blank the working copy — the
@@ -315,9 +318,33 @@ class AssetModelsController extends Controller
      *
      * @param  int  $modelId
      */
-    public function getCustomFields($modelId): View
+    public function getCustomFields(int|string $modelId): View
     {
-        return view('models.custom_fields_form')->with('model', AssetModel::find($modelId));
+        // Endpoint fires from the asset create/edit form's model-select
+        // change handler (hardware/edit.blade.php's fetchCustomFields
+        // XHR) to swap in the picked model's custom-field form partial.
+        // Zero-permission accounts must be blocked. This used to have
+        // no guard at all, so anyone authenticated could enumerate every
+        // model's schema by iterating IDs. The guard has to accept
+        // the three legit caller shapes: asset creators (from /hardware/
+        // create), asset editors (from /hardware/{id}/edit), and model
+        // viewers (from /models/{id}/edit's custom-field preview). Any-of
+        // is cheaper than falling back on Gate::authorize's single-perm
+        // check because none of those three alone covers every legit
+        // caller.
+        $user = auth()->user();
+        if (! $user?->can('view', AssetModel::class)
+            && ! $user?->can('create', Asset::class)
+            && ! $user?->can('update', Asset::class)) {
+            abort(403);
+        }
+
+        $model = AssetModel::with('defaultValues')->find($modelId);
+
+        return view('models.custom_fields_form', [
+            'fieldset' => CustomFieldset::with('fields')->find($model?->fieldset_id),
+            'defaultValues' => CustomFieldDefault::valuesFor($model),
+        ]);
     }
 
     /**
@@ -410,8 +437,6 @@ class AssetModelsController extends Controller
      * @author [A. Gianotto] [<snipe@snipe.net>]
      *
      * @since [v1.0]
-     *
-     * @param  int  $modelId
      */
     public function postBulkDelete(Request $request): RedirectResponse
     {
@@ -458,61 +483,230 @@ class AssetModelsController extends Controller
     }
 
     /**
-     * Adds default values to a model (as long as they are truthy)
+     * Bulk-fulfill screen for a model's pending-request queue. An
+     * AssetModel request ("I want a Macbook Pro 14") fulfills by
+     * checking out a specific available Asset OF that model to the
+     * requester - so each row here picks an asset from the model's
+     * currently-available pool. Small pool = plain <select> picker
+     * with the first available option pre-selected as an "auto-
+     * pick" default (admins who don't care which specific unit can
+     * just tick + submit, and admins who do care flip the select).
      *
-     * @param  AssetModel  $model
+     * Rows compete for the same limited pool, so the picker options
+     * per row all draw from the SAME available-asset list up-front.
+     * The store method serializes assignments and validates the
+     * chosen asset is still free at commit time (rollback the row
+     * if someone else grabbed it in between page-load and submit).
      */
-    private function assignCustomFieldsDefaultValues(AssetModel|SnipeModel $model, array $defaultValues): bool
+    public function bulkFulfillRequests(AssetModel $model)
     {
-        $data = [];
-        foreach ($defaultValues as $customFieldId => $defaultValue) {
-            $customField = CustomField::find($customFieldId);
+        $this->authorize('checkout', Asset::class);
 
-            $data[$customField->db_column] = $defaultValue;
+        $pendingRequests = CheckoutRequest::pending()
+            ->where('requestable_type', AssetModel::class)
+            ->where('requestable_id', $model->id)
+            ->with('user')
+            ->orderBy('created_at')
+            ->orderBy('id')
+            ->get()
+            ->filter(fn (CheckoutRequest $r) => $r->user !== null)
+            ->values();
+
+        if ($pendingRequests->isEmpty()) {
+            return redirect()->route('models.show', $model)
+                ->with('info', trans('admin/hardware/message.requests.no_active'));
         }
 
-        $allRules = $model->fieldset->validation_rules();
-        $rules = [];
+        // Available = deployable-status assets of this model with
+        // no current assignee. Same pool feeds every row's picker;
+        // admins can hand out the same pre-selected first option
+        // to N requesters by editing each row, or use the auto-
+        // pick default and only fulfill up to available_count rows
+        // at a time.
+        $availableAssets = Asset::where('model_id', $model->id)
+            ->whereNull('assigned_to')
+            ->whereHas('status', fn ($q) => $q->where('deployable', 1))
+            ->with('model')
+            ->orderBy('asset_tag')
+            ->get();
 
-        foreach ($allRules as $field => $validation) {
-            // If the field is marked as required, eliminate the rule so it doesn't interfere with the default values
-            // (we are at model level, the rule still applies when creating a new asset using this model)
-            $index = array_search('required', $validation);
-            if ($index !== false) {
-                $validation[$index] = 'nullable';
+        // Auto-pick: pre-select a DIFFERENT asset per row so a
+        // straight submit without edits doesn't collide (every
+        // row defaulting to the first available asset would
+        // conflict at commit-time with only the first row
+        // winning). Nth row gets the Nth available asset in the
+        // pool. If there are more rows than available assets,
+        // the trailing rows pre-select the pool's last option
+        // (admin has to manually resolve the overflow, or wait
+        // for stock). The full pool still populates each select
+        // so admins can override the auto-pick.
+        $rowContext = [];
+        $poolIndex = 0;
+        foreach ($pendingRequests as $request) {
+            $default = null;
+            if ($availableAssets->isNotEmpty()) {
+                $default = ($availableAssets[$poolIndex] ?? $availableAssets->last())->id;
+                $poolIndex++;
             }
-            $rules[$field] = $validation;
+            $rowContext[$request->id] = [
+                'availableAssets' => $availableAssets,
+                'defaultAssetId' => $default,
+                'emptyMessage' => $availableAssets->isEmpty()
+                    ? trans('admin/hardware/message.requests.no_available_units')
+                    : null,
+            ];
         }
 
-        $attributes = [];
-        foreach ($model->fieldset->fields as $field) {
-            $attributes[$field->db_column] = trim(preg_replace('/_+|snipeit|\d+/', ' ', $field->db_column));
-        }
-
-        $validator = Validator::make($data, $rules)->setAttributeNames($attributes);
-
-        if ($validator->fails()) {
-            $this->validatorErrors = $validator->errors();
-
-            return false;
-        }
-
-        foreach ($defaultValues as $customFieldId => $defaultValue) {
-            if (is_array($defaultValue)) {
-                $model->defaultValues()->attach($customFieldId, ['default_value' => implode(', ', $defaultValue)]);
-            } elseif ($defaultValue) {
-                $model->defaultValues()->attach($customFieldId, ['default_value' => $defaultValue]);
-            }
-        }
-
-        return true;
+        return view('checkouts/fulfill-multiple-to-asset', [
+            'item' => $model,
+            'pendingRequests' => $pendingRequests,
+            'rowContext' => $rowContext,
+            'formRoute' => route('models.fulfill-requests.store', $model),
+            'remaining' => $availableAssets->count(),
+            // AssetModel is one asset per request (each fulfillment
+            // consumes one unit from the pool); no per-row qty
+            // input needed.
+            'hideQty' => true,
+        ]);
     }
 
     /**
-     * Removes all default values
+     * Iterate + fulfill. Each ticked row assigns the admin-picked
+     * asset to the requester in its own transaction (per-row
+     * partial-success). Uses lockForUpdate on the target asset to
+     * catch the race where two admins load the same page and both
+     * try to hand out the same unit - the second submit sees
+     * assigned_to already set and skips the row with an error.
+     *
+     * Since the checkout target is a User (asset -> user), the
+     * state-machine event listener catches the fulfillment and
+     * closes the matching request automatically. No explicit
+     * FulfillCheckoutRequestAction call needed here - but we call
+     * it anyway as belt-and-suspenders for the case where the
+     * listener would otherwise silently skip (e.g. LicenseSeat -
+     * unrelated but same defensive pattern).
      */
-    private function removeCustomFieldsDefaultValues(AssetModel|SnipeModel $model): void
+    public function bulkFulfillStoreRequests(Request $request, AssetModel $model): RedirectResponse
     {
-        $model->defaultValues()->detach();
+        $this->authorize('checkout', Asset::class);
+
+        // Checkboxes post as enabled_requests[<request_id>]="1",
+        // keyed by request id (unchecked boxes don't post at all).
+        $enabledIds = collect(array_keys((array) $request->input('enabled_requests', [])))
+            ->map(fn ($id) => (int) $id)
+            ->filter()
+            ->unique()
+            ->values();
+
+        if ($enabledIds->isEmpty()) {
+            return redirect()->route('models.fulfill-requests.create', $model)
+                ->with('error', trans('admin/hardware/message.requests.no_selection'));
+        }
+
+        $assetInputs = (array) $request->input('asset_id', []);
+        $noteInputs = (array) $request->input('notes', []);
+
+        $requests = CheckoutRequest::pending()
+            ->where('requestable_type', AssetModel::class)
+            ->where('requestable_id', $model->id)
+            ->whereIn('id', $enabledIds)
+            ->with('user')
+            ->get()
+            ->keyBy('id');
+
+        $adminUser = auth()->user();
+        $fulfilled = 0;
+        $errors = [];
+
+        foreach ($enabledIds as $requestId) {
+            /** @var CheckoutRequest|null $checkoutRequest */
+            $checkoutRequest = $requests->get($requestId);
+            if (! $checkoutRequest) {
+                $errors[] = trans('admin/hardware/message.requests.row_stale', ['id' => $requestId]);
+
+                continue;
+            }
+
+            $targetAssetId = (int) ($assetInputs[$requestId] ?? 0);
+            $note = $noteInputs[$requestId] ?? $checkoutRequest->notes;
+
+            $requester = $checkoutRequest->user;
+            if (! $requester) {
+                $errors[] = trans('admin/hardware/message.requests.row_user_missing', ['id' => $requestId]);
+
+                continue;
+            }
+
+            $checkedOut = false;
+
+            DB::transaction(function () use ($model, $targetAssetId, $requester, $adminUser, $note, $requestId, &$errors, &$checkedOut): void {
+                $locked = Asset::whereKey($targetAssetId)->lockForUpdate()->first();
+
+                // Model + availability guard. The picker only offers
+                // available assets of this model, but a hand-crafted
+                // POST or a stale page load could point at an off-
+                // model or already-assigned asset. Re-check both
+                // under lock so the pool contract holds.
+                if (! $locked || $locked->model_id !== $model->id) {
+                    $errors[] = trans('admin/hardware/message.requests.row_asset_not_available', ['id' => $requestId]);
+
+                    return;
+                }
+                if (! empty($locked->assigned_to)) {
+                    $errors[] = trans('admin/hardware/message.requests.row_asset_taken', ['id' => $requestId]);
+
+                    return;
+                }
+                if (! $locked->availableForCheckout()) {
+                    $errors[] = trans('admin/hardware/message.requests.row_asset_not_available', ['id' => $requestId]);
+
+                    return;
+                }
+                if (! $locked->canCheckoutTo($requester)) {
+                    $errors[] = trans('admin/hardware/message.requests.row_company_mismatch', [
+                        'id' => $requestId,
+                        'user' => $requester->display_name,
+                    ]);
+
+                    return;
+                }
+
+                $checkedOut = (bool) $locked->checkOut(
+                    $requester,
+                    $adminUser,
+                    date('Y-m-d H:i:s'),
+                    null,
+                    $note,
+                );
+            });
+
+            if (! $checkedOut) {
+                continue;
+            }
+
+            // The state-machine listener only matches requestable_type=Asset;
+            // AssetModel-typed request rows would slip past it. Call
+            // the action explicitly, passing qty=1 - each row hands
+            // out ONE asset, so a request for "3 laptops of this
+            // model" needs three row-submits (or three model
+            // requests) to fully close. Partial-fulfillment
+            // tracking keeps the row on the queue between passes.
+            try {
+                FulfillCheckoutRequestAction::run($checkoutRequest, null, 1);
+            } catch (\Throwable $e) {
+                Log::warning('Bulk-fulfill state-machine close failed for request '.$requestId.': '.$e->getMessage());
+            }
+
+            $fulfilled++;
+        }
+
+        $summary = trans('admin/hardware/message.requests.bulk_summary', [
+            'fulfilled' => $fulfilled,
+            'total' => $enabledIds->count(),
+        ]);
+
+        return redirect()->route('requests.index')
+            ->with($fulfilled > 0 ? 'success' : 'warning', $summary)
+            ->with('multi_error_messages', $errors);
     }
 }

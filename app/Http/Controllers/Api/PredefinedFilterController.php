@@ -2,6 +2,15 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Helpers\Helper;
+use App\Http\Controllers\Controller;
+use App\Http\Transformers\PredefinedFiltersTransformer;
+use App\Http\Transformers\SelectlistTransformer;
+use App\Services\PredefinedFilterService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Validator;
 
 class PredefinedFilterController extends Controller
 {
@@ -12,11 +21,14 @@ class PredefinedFilterController extends Controller
         $this->service = $service;
     }
 
-    public function index()
+    public function index(Request $request)
     {
-        $filters = $this->service->getAllViewableFilters();
+        $result = $this->service->getAllViewableFilters($request);
 
-        return response()->json((new PredefinedFiltersTransformer)->transformPredefinedFilters($filters, $filters->count()));
+        return response()->json((new PredefinedFiltersTransformer)->transformPredefinedFilters(
+            $result['filters'],
+            $result['total'],
+        ));
     }
 
     public function show(int $id): JsonResponse
@@ -27,7 +39,7 @@ class PredefinedFilterController extends Controller
             return response()->json(['message' => trans('admin/predefinedFilters/message.does_not_exist')], 404);
         }
 
-        if ($filter->userHasPermission(Auth::user(), 'view')){
+        if ($filter->userHasPermission(Auth::user(), 'view')) {
             return response()->json($filter->toArray());
         }
 

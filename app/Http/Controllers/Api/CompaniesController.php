@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Enums\FileStorage;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\FilterRequest;
@@ -96,7 +97,10 @@ class CompaniesController extends Controller
                 $companies->where('parent_id', '=', (int) $parentId);
             }
         }
-
+        if ($request->boolean('has_webhook')) {
+            $companies->whereNotNull('webhook_endpoint')
+                ->where('webhook_endpoint', '!=', '');
+        }
         // Make sure the offset and limit are actually integers and do not exceed system limits
         $total = $companies->count();
         $offset = ($request->input('offset') > $total) ? $total : app('api_offset_value');
@@ -117,7 +121,6 @@ class CompaniesController extends Controller
                 break;
         }
 
-
         $companies = $companies->skip($offset)->take($limit)->get();
 
         return (new CompaniesTransformer)->transformCompanies($companies, $total);
@@ -134,6 +137,11 @@ class CompaniesController extends Controller
     public function store(ImageUploadRequest $request): JsonResponse
     {
         $this->authorize('create', Company::class);
+
+        if ($denied = $this->rejectUnauthorizedWebhookFields($request)) {
+            return $denied;
+        }
+
         $company = new Company;
         $company->fill($request->all());
         $company->created_by = auth()->id();
@@ -188,6 +196,11 @@ class CompaniesController extends Controller
         $this->authorize('update', Company::class);
         $company = Company::findOrFail($id);
         $this->authorize('update', $company);
+
+        if ($denied = $this->rejectUnauthorizedWebhookFields($request)) {
+            return $denied;
+        }
+
         $company->fill($request->all());
         $company = $request->handleImages($company);
 
@@ -292,7 +305,7 @@ class CompaniesController extends Controller
             // Searching breaks hierarchy display anyway — render flat results.
             foreach ($companies as $company) {
                 $company->use_image = ($company->image)
-                    ? Storage::disk('public')->url('companies/'.$company->image)
+                    ? Storage::disk('public')->url(FileStorage::Companies->publicPath().$company->image)
                     : null;
             }
             $sorted = $companies;
@@ -318,6 +331,39 @@ class CompaniesController extends Controller
             $sorted = new Collection(Company::indenter($companies_by_parent));
         }
 
-        return (new SelectlistTransformer)->transformSelectlist(Helper::paginateCollection($sorted));
+        return (new SelectlistTransformer)->transformSelectlist(Helper::paginateCollectionOrAll($sorted));
+    }
+
+    /**
+     * Fail-loud guard for GHSA-x9rj-mmg2-wcfv. Webhook configuration on
+     * a company drives outbound HTTP POSTs on every subsequent asset
+     * checkout / checkin, so the Livewire integration-settings form
+     * gates it on isSuperUser(). This REST path must enforce the same
+     * control: if the caller sent any of Company::GATED_WEBHOOK_FIELDS
+     * and is not a superuser, fail with an error naming the fields that
+     * were refused rather than silently stripping them (silent stripping
+     * returned success and misrepresented what persisted, which was the
+     * exact anti-pattern the User::GATED_AUTH_FIELDS fix called out).
+     * Returns null when nothing to reject so callers can early-return
+     * on the first truthy response.
+     */
+    private function rejectUnauthorizedWebhookFields(Request $request): ?JsonResponse
+    {
+        $requested = array_values(array_intersect(
+            Company::GATED_WEBHOOK_FIELDS,
+            array_keys($request->all())
+        ));
+
+        if (empty($requested) || auth()->user()->isSuperUser()) {
+            return null;
+        }
+
+        return response()->json(Helper::formatStandardApiResponse(
+            'error',
+            null,
+            trans('admin/companies/message.webhook_fields_require_superuser', [
+                'fields' => implode(', ', $requested),
+            ])
+        ));
     }
 }

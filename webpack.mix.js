@@ -1,6 +1,29 @@
 const mix = require("laravel-mix");
 const fs = require("node:fs");
 
+// Mix 6 generates css-loader 5 options. Keep its URL filtering and CSS
+// module exports compatible with the css-loader 7 dependency override.
+mix.override(config => {
+    const rules = config.module.rules.flatMap(rule => rule.oneOf || [rule]);
+
+    for (const rule of rules) {
+        for (const loader of rule.use || []) {
+            if (typeof loader !== 'object' || loader.loader !== require.resolve('css-loader')) {
+                continue;
+            }
+
+            if (typeof loader.options.url === 'function') {
+                loader.options.url = { filter: loader.options.url };
+            }
+
+            if (loader.options.modules) {
+                loader.options.modules.namedExport = false;
+                loader.options.modules.exportLocalsConvention = 'as-is';
+            }
+        }
+    }
+});
+
 // This generates a file called app.css, which we use
 // later on to build all.css
 mix
@@ -139,6 +162,21 @@ mix
     "./public/js/dist/all.js"
   ).sourceMaps(true, 'source-map', 'source-map').version();
 
+/**
+ * Standalone chunk for calendar pages. FullCalendar v6 is
+ * ES-module-first and ~200KB; keeping it out of the always-loaded
+ * all.js bundle so pages that don't render a calendar don't pay the
+ * cost. Exposes window.snipeitCalendar.init(elementId, config) so
+ * per-entity calendar blades (maintenances, upcoming audits, expected
+ * checkins, user end-dates, etc.) share the same init path and only
+ * differ in which JSON events endpoint they hit.
+ */
+mix
+  .js(
+    './resources/assets/js/snipeit-calendar.js',
+    './public/js/dist/snipeit-calendar.js'
+  ).sourceMaps(true, 'source-map', 'source-map').version();
+
 
 
 /**
@@ -170,6 +208,7 @@ mix
             './node_modules/bootstrap-table/dist/extensions/addrbar/bootstrap-table-addrbar.js',
             './node_modules/bootstrap-table/dist/extensions/print/bootstrap-table-print.min.js',
             './node_modules/bootstrap-table/dist/extensions/custom-view/bootstrap-table-custom-view.js',
+            './node_modules/bootstrap-table/dist/extensions/reorder-columns/bootstrap-table-reorder-columns.js',
             './resources/assets/js/extensions/jquery.base64.js',
             './node_modules/tableexport.jquery.plugin/tableExport.min.js',
             './node_modules/tableexport.jquery.plugin/libs/jsPDF/jspdf.umd.min.js',

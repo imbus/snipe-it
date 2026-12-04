@@ -2,11 +2,14 @@
 
 namespace App\Presenters;
 
+use App\Enums\FileStorage;
 use App\Models\Setting;
 use Illuminate\Support\Facades\Storage;
 
 /**
  * Class UserPresenter
+ *
+ * @property \App\Models\User $model
  */
 class UserPresenter extends Presenter
 {
@@ -122,7 +125,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'vip',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/users/general.vip_label'),
@@ -132,7 +135,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'remote',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/users/general.remote'),
@@ -282,6 +285,7 @@ class UserPresenter extends Presenter
                 'escape' => true,
                 'class' => 'css-barcode',
                 'title' => trans('general.assets'),
+                'titleTooltip' => trans('general.assets'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserAssetsFormatter',
             ],
@@ -293,6 +297,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-license',
                 'title' => trans('general.licenses'),
+                'titleTooltip' => trans('general.licenses'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserLicensesFormatter',
             ],
@@ -304,6 +309,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-consumable',
                 'title' => trans('general.consumables'),
+                'titleTooltip' => trans('general.consumables'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserConsumablesFormatter',
             ],
@@ -315,6 +321,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-accessory',
                 'title' => trans('general.accessories'),
+                'titleTooltip' => trans('general.accessories'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserAccessoriesFormatter',
             ],
@@ -326,6 +333,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-users',
                 'title' => trans('admin/users/table.managed_users'),
+                'titleTooltip' => trans('admin/users/table.managed_users'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserManagedUsersFormatter',
             ],
@@ -337,6 +345,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-location',
                 'title' => trans('admin/users/table.managed_locations'),
+                'titleTooltip' => trans('admin/users/table.managed_locations'),
                 'visible' => true,
                 'formatter' => 'linkNumberToUserManagedLocationsFormatter',
             ],
@@ -348,6 +357,7 @@ class UserPresenter extends Presenter
                 'switchable' => true,
                 'class' => 'css-maintenances',
                 'title' => trans('general.maintenances'),
+                'titleTooltip' => trans('general.maintenances'),
                 'visible' => false,
                 'formatter' => 'linkNumberToUserAssignedMaintenancesFormatter',
             ],
@@ -363,7 +373,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'groups',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => false,
                 'switchable' => true,
                 'title' => trans('general.groups'),
@@ -373,7 +383,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'ldap_import',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/settings/general.ldap_enabled'),
@@ -383,7 +393,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'two_factor_enrolled',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/users/general.two_factor_enrolled'),
@@ -393,7 +403,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'two_factor_optin',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('admin/users/general.two_factor_active'),
@@ -403,7 +413,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'activated',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('general.login_enabled'),
@@ -413,7 +423,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'autoassign_licenses',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('general.autoassign_licenses'),
@@ -423,7 +433,7 @@ class UserPresenter extends Presenter
             [
                 'field' => 'created_by',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'title' => trans('general.created_by'),
                 'visible' => false,
@@ -471,12 +481,32 @@ class UserPresenter extends Presenter
             [
                 'field' => 'last_login',
                 'scope' => 'col',
-                'searchable' => false,
+                'searchable' => true,
                 'sortable' => true,
                 'switchable' => true,
                 'title' => trans('general.last_login'),
                 'visible' => false,
                 'formatter' => 'dateDisplayFormatter',
+            ],
+            [
+                'field' => 'activated_at',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => true,
+                'switchable' => true,
+                'title' => trans('general.activated_at'),
+                'visible' => false,
+                'formatter' => 'dateDisplayFormatter',
+            ],
+            [
+                'field' => 'show_in_list',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => true,
+                'switchable' => true,
+                'title' => trans('general.show_in_list'),
+                'visible' => false,
+                'formatter' => 'trueFalseFormatter',
             ],
             [
                 'field' => 'actions',
@@ -545,7 +575,7 @@ class UserPresenter extends Presenter
             }
 
             // Otherwise assume it's an uploaded image
-            return Storage::disk('public')->url('avatars/'.e($this->avatar));
+            return Storage::disk('public')->url(FileStorage::Avatars->publicPath().e($this->avatar));
         }
 
         // If the default is system default
@@ -555,7 +585,7 @@ class UserPresenter extends Presenter
 
         // If there is a custom default avatar
         if (Setting::getSettings()->default_avatar != '') {
-            return Storage::disk('public')->url('avatars/'.e(Setting::getSettings()->default_avatar));
+            return Storage::disk('public')->url(FileStorage::Avatars->publicPath().e(Setting::getSettings()->default_avatar));
         }
 
         // If there is no default and no custom avatar, check for gravatar
@@ -614,5 +644,219 @@ class UserPresenter extends Presenter
         }
 
         return '<span class="'.(($this->deleted_at != '') ? 'deleted' : '').'">'.e($this->display_name).'</span>';
+    }
+
+    public function calendarUrl(): ?string
+    {
+        return route('users.show', $this->model->id);
+    }
+
+    public function calendarColor(): ?string
+    {
+        return $this->model->department?->tag_color
+            ?? $this->model->company?->color;
+    }
+
+    public static function consumablesDataTableLayout(): string
+    {
+        $layout = [
+            [
+                'field' => 'consumable',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => true,
+                'switchable' => false,
+                'title' => trans('general.name'),
+                'visible' => true,
+                'formatter' => 'consumablesLinkObjFormatter',
+            ],
+            [
+                'field' => 'qty',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.qty'),
+                'visible' => true,
+                'footerFormatter' => 'sumFormatter',
+                'class' => 'text-right',
+            ],
+            [
+                'field' => 'purchase_cost',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.unit_cost'),
+                'visible' => true,
+                'footerFormatter' => 'sumFormatter',
+                'class' => 'text-right',
+            ],
+            [
+                'field' => 'created_at',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => true,
+                'switchable' => true,
+                'title' => trans('general.date'),
+                'visible' => true,
+                'formatter' => 'dateDisplayFormatter',
+            ],
+            [
+                'field' => 'note',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.notes'),
+                'visible' => true,
+            ],
+        ];
+
+        return json_encode($layout);
+    }
+
+    public static function accessoriesDataTableLayout(): string
+    {
+        $layout = [
+            [
+                'field' => 'accessory',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => true,
+                'switchable' => false,
+                'title' => trans('general.name'),
+                'visible' => true,
+                'formatter' => 'accessoriesLinkObjFormatter',
+            ],
+            [
+                'field' => 'created_at',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => true,
+                'switchable' => true,
+                'title' => trans('general.date'),
+                'visible' => true,
+                'formatter' => 'dateDisplayFormatter',
+            ],
+            [
+                'field' => 'note',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.notes'),
+                'visible' => true,
+            ],
+            [
+                'field' => 'purchase_cost',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.unit_cost'),
+                'visible' => true,
+                'footerFormatter' => 'sumFormatter',
+                'class' => 'text-right',
+            ],
+            [
+                'field' => 'actions',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => false,
+                'title' => trans('table.actions'),
+                'visible' => true,
+                'formatter' => 'accessoriesInOutFormatter',
+                'class' => 'hidden-print',
+            ],
+        ];
+
+        return json_encode($layout);
+    }
+
+    public static function licensesDataTableLayout(): string
+    {
+        $layout = [
+            [
+                'field' => 'checkbox',
+                'scope' => 'col',
+                'checkbox' => true,
+                'titleTooltip' => trans('general.select_all_none'),
+                'printIgnore' => true,
+                'class' => 'hidden-print',
+            ],
+            [
+                'field' => 'license',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => false,
+                'switchable' => false,
+                'title' => trans('general.name'),
+                'visible' => true,
+                'formatter' => 'licensesLinkObjFormatter',
+            ],
+            [
+                'field' => 'serial',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('admin/licenses/form.license_key'),
+                'visible' => true,
+                'formatter' => 'licenseKeyFormatter',
+            ], [
+                'field' => 'category',
+                'scope' => 'col',
+                'searchable' => true,
+                'sortable' => true,
+                'switchable' => true,
+                'title' => trans('general.category'),
+                'visible' => false,
+                'formatter' => 'categoriesLinkObjFormatter',
+            ],
+            [
+                'field' => 'purchase_cost',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.purchase_cost'),
+                'visible' => true,
+                'footerFormatter' => 'sumFormatter',
+                'class' => 'text-right',
+            ],
+            [
+                'field' => 'purchase_order',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('admin/licenses/form.purchase_order'),
+                'visible' => true,
+            ],
+            [
+                'field' => 'order_number',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => true,
+                'title' => trans('general.order_number'),
+                'visible' => true,
+            ],
+            [
+                'field' => 'actions',
+                'scope' => 'col',
+                'searchable' => false,
+                'sortable' => false,
+                'switchable' => false,
+                'title' => trans('table.actions'),
+                'visible' => true,
+                'formatter' => 'licenseSeatInOutFormatter',
+                'class' => 'hidden-print',
+            ],
+        ];
+
+        return json_encode($layout);
     }
 }

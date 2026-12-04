@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Enums\FileStorage;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ImageUploadRequest;
@@ -12,6 +13,7 @@ use App\Http\Transformers\AssetsTransformer;
 use App\Http\Transformers\SelectlistTransformer;
 use App\Models\Asset;
 use App\Models\AssetModel;
+use App\Models\CompanyableScope;
 use App\Models\Setting;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -44,6 +46,9 @@ class AssetModelsController extends Controller
                 'image',
                 'name',
                 'model_number',
+                'mfg_marketing_name',
+                'mfg_release_date',
+                'mfg_discontinued_date',
                 'min_amt',
                 'eol',
                 'notes',
@@ -72,6 +77,9 @@ class AssetModelsController extends Controller
             'models.image',
             'models.name',
             'models.model_number',
+            'models.mfg_marketing_name',
+            'models.mfg_release_date',
+            'models.mfg_discontinued_date',
             'models.min_amt',
             'models.eol',
             'models.created_by',
@@ -86,7 +94,7 @@ class AssetModelsController extends Controller
             'models.updated_at',
             'models.require_serial',
         ])
-            ->with('category', 'depreciation', 'manufacturer', 'fieldset.fields.defaultValues', 'adminuser')
+            ->with('category', 'depreciation', 'manufacturer', 'adminuser')
             ->withCount('assets as assets_count')
             ->withCount('availableAssets as remaining')
             ->withCount('assignedAssets as assets_assigned_count')
@@ -199,7 +207,7 @@ class AssetModelsController extends Controller
      *
      * @param  int  $id
      */
-    public function show($id): array
+    public function show(int|string $id): array
     {
         $this->authorize('view', AssetModel::class);
         $assetmodel = AssetModel::withCount('assets as assets_count')->findOrFail($id);
@@ -216,12 +224,41 @@ class AssetModelsController extends Controller
      *
      * @param  int  $id
      */
-    public function assets($id): array
+    public function assets(Request $request, $id): JsonResponse|array
     {
-        $this->authorize('view', AssetModel::class);
-        $assets = Asset::where('model_id', '=', $id)->get();
 
-        return (new AssetsTransformer)->transformAssets($assets, $assets->count());
+        $this->authorize('view', AssetModel::class);
+        $this->authorize('view', Asset::class);
+        $model = AssetModel::findOrFail($id);
+
+        // Eager-load the same relations AssetsTransformer walks per row.
+        // Without this, a page of 500 assets triggers 500-plus follow-up
+        // queries for status, company, assignedTo, adminuser, and the
+        // model / manufacturer / category chain the transformer expands
+        // on each row.
+        $assets = Asset::where('model_id', $model->id)
+            ->with(
+                'model',
+                'model.category',
+                'model.manufacturer',
+                'model.depreciation',
+                'custom_fieldset',
+                'location',
+                'defaultLoc',
+                'status',
+                'company',
+                'assignedTo',
+                'adminuser',
+                'supplier',
+            );
+
+        $total = $assets->count();
+        $offset = ($request->input('offset') > $total) ? $total : app('api_offset_value');
+        $limit = app('api_limit_value');
+
+        $assets = $assets->skip($offset)->take($limit)->get();
+
+        return (new AssetsTransformer)->transformAssets($assets, $total);
     }
 
     /**
@@ -235,7 +272,7 @@ class AssetModelsController extends Controller
      * @param  int  $id
      * @return Response
      */
-    public function update(StoreAssetModelRequest $request, $id): JsonResponse
+    public function update(StoreAssetModelRequest $request, int|string $id): JsonResponse
     {
         $this->authorize('update', AssetModel::class);
         $assetmodel = AssetModel::findOrFail($id);
@@ -276,7 +313,7 @@ class AssetModelsController extends Controller
         $assetmodel = AssetModel::findOrFail($id);
         $this->authorize('delete', $assetmodel);
 
-        if ($assetmodel->assets()->count() > 0) {
+        if ($assetmodel->assets()->withoutGlobalScope(CompanyableScope::class)->count() > 0) {
             return response()->json(Helper::formatStandardApiResponse('error', null, trans('admin/models/message.assoc_users')));
         }
 
@@ -290,6 +327,30 @@ class AssetModelsController extends Controller
         $assetmodel->delete();
 
         return response()->json(Helper::formatStandardApiResponse('success', null, trans('admin/models/message.delete.success')));
+    }
+
+    /**
+     * Restore a soft-deleted asset model.
+     */
+    public function restore($id): JsonResponse
+    {
+        $this->authorize('delete', AssetModel::class);
+
+        if ($assetmodel = AssetModel::withTrashed()->find($id)) {
+
+            if ($assetmodel->deleted_at == '') {
+                return response()->json(Helper::formatStandardApiResponse('error', null, trans('general.not_deleted', ['item_type' => trans('general.asset_model')])), 200);
+            }
+
+            // The `restore` action_log entry is written by Loggable during restore
+            if ($assetmodel->restore()) {
+                return response()->json(Helper::formatStandardApiResponse('success', null, trans('admin/models/message.restore.success')), 200);
+            }
+
+            return response()->json(Helper::formatStandardApiResponse('error', null, trans('general.could_not_restore', ['item_type' => trans('general.asset_model'), 'error' => $assetmodel->getErrors()->first()])), 200);
+        }
+
+        return response()->json(Helper::formatStandardApiResponse('error', null, trans('admin/models/message.does_not_exist')), 200);
     }
 
     /**
@@ -319,7 +380,9 @@ class AssetModelsController extends Controller
             $assetmodels = $assetmodels->SearchByManufacturerOrCat($request->input('search'));
         }
 
-        $assetmodels = $assetmodels->OrderCategory('ASC')->OrderManufacturer('ASC')->orderby('models.name', 'asc')->orderby('models.model_number', 'asc')->paginate(50);
+        $assetmodels = Helper::paginateBuilderOrAll(
+            $assetmodels->OrderCategory('ASC')->OrderManufacturer('ASC')->orderby('models.name', 'asc')->orderby('models.model_number', 'asc')
+        );
 
         foreach ($assetmodels as $assetmodel) {
             $assetmodel->use_text = '';
@@ -338,7 +401,7 @@ class AssetModelsController extends Controller
                 $assetmodel->use_text .= ' (#'.$assetmodel->model_number.')';
             }
 
-            $assetmodel->use_image = ($settings->modellistCheckedValue('image') && ($assetmodel->image)) ? Storage::disk('public')->url('models/'.e($assetmodel->image)) : null;
+            $assetmodel->use_image = ($settings->modellistCheckedValue('image') && ($assetmodel->image)) ? Storage::disk('public')->url(FileStorage::Models->publicPath().e($assetmodel->image)) : null;
         }
 
         return (new SelectlistTransformer)->transformSelectlist($assetmodels);
@@ -354,5 +417,43 @@ class AssetModelsController extends Controller
         $history = (clone $historyQuery)->skip($offset)->take($limit)->get();
 
         return response()->json((new ActionlogsTransformer)->transformActionlogs($history, $total), 200, ['Content-Type' => 'application/json;charset=utf8'], JSON_UNESCAPED_UNICODE);
+    }
+
+    /**
+     * List asset models that are requestable AND reachable by the
+     * current caller (per FMCS + location scoping). Hydrates the
+     * models tab on /account/requestable so the shell page can drop
+     * its server-rendered @foreach and match the pattern the other
+     * requestable tabs (accessory / consumable / component / license)
+     * already use. Row shape carries assigned_to_self plus
+     * available_actions.request/cancel so the JS actions formatter
+     * can pick the right button per row without a second query.
+     */
+    public function requestable(Request $request): array
+    {
+        $this->authorize('viewRequestable', AssetModel::class);
+
+        $query = AssetModel::with('category', 'manufacturer', 'requests')
+            ->withCount('availableAssets as remaining')
+            ->Requestable();
+
+        if ($request->filled('search')) {
+            $search = $request->input('search');
+            $query->where(function ($q) use ($search) {
+                $q->where('models.name', 'LIKE', '%'.$search.'%')
+                    ->orWhere('models.model_number', 'LIKE', '%'.$search.'%');
+            });
+        }
+
+        $total = $query->count();
+        $offset = ($request->input('offset') > $total) ? $total : app('api_offset_value');
+        $limit = app('api_limit_value');
+
+        $order = $request->input('order') === 'asc' ? 'asc' : 'desc';
+        $sort = in_array($request->input('sort'), ['name', 'created_at', 'remaining'], true) ? $request->input('sort') : 'name';
+
+        $rows = $query->orderBy($sort, $order)->skip($offset)->take($limit)->get();
+
+        return (new AssetModelsTransformer)->transformRequestedModels($rows, $total);
     }
 }

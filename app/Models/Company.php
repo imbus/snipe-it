@@ -2,14 +2,19 @@
 
 namespace App\Models;
 
+use App\Enums\FileStorage;
 use App\Http\Traits\UniqueUndeletedTrait;
+use App\Models\Builders\CompanyQueryBuilder;
 use App\Models\Traits\CompanyableTrait;
 use App\Models\Traits\HasUploads;
 use App\Models\Traits\Loggable;
 use App\Models\Traits\Searchable;
 use App\Presenters\CompanyPresenter;
 use App\Presenters\Presentable;
+use App\Rules\ExternalUrl;
+use Exception;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +29,8 @@ use Watson\Validating\ValidatingTrait;
  * Model for Companies.
  *
  * @version v1.8
+ *
+ * @mixin IdeHelperCompany
  */
 final class Company extends SnipeModel
 {
@@ -36,14 +43,46 @@ final class Company extends SnipeModel
 
     protected $table = 'companies';
 
-    // Declare the rules for the model validation
+    /**
+     * Fields that configure a per-company outbound webhook. These are the
+     * same fields the Livewire IntegrationSettingsForm gates on
+     * isSuperUser(), so the REST API must enforce the same control. Any
+     * controller / importer / job that mass-assigns from user input needs
+     * to reject the write when the user lacks superuser, rather than
+     * silently dropping the fields.
+     */
+    public const GATED_WEBHOOK_FIELDS = [
+        'webhook_selected',
+        'webhook_endpoint',
+        'webhook_channel',
+        'webhook_botname',
+    ];
+
+    // Declare the rules for the model validation. The ExternalUrl rule
+    // for webhook_endpoint is layered on in getRules() below because PHP
+    // rejects `new` in a property-default array initializer.
     protected $rules = [
         'name' => 'required|max:255|unique_undeleted_in_scope:parent_id',
         'fax' => 'min:7|max:35|nullable',
         'phone' => 'min:7|max:35|nullable',
         'email' => 'email|max:150|nullable',
-        'parent_id' => 'nullable|integer|exists:companies,id|parent_must_be_top_level:companies,id|must_have_no_children:companies,id',
+        'parent_id' => 'nullable|integer|exists:companies,id|parent_must_be_top_level:companies,id|must_have_no_children:companies,id|parent_within_scope',
+        'webhook_selected' => 'nullable|string|in:slack,general,google,microsoft',
+        'webhook_channel' => 'nullable|string',
+        'webhook_botname' => 'nullable|string|max:255',
+        'tag_color' => ['nullable', 'regex:/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/'],
     ];
+
+    /**
+     * PHP 8.2 doesn't allow `new` in a property default, so the ExternalUrl rule is added on here.
+     */
+    public function getRules()
+    {
+        $rules = $this->rules;
+        $rules['webhook_endpoint'] = ['nullable', 'url', new ExternalUrl('app.webhook_allow_internal_targets')];
+
+        return $rules;
+    }
 
     protected $casts = [
         'parent_id' => 'integer',
@@ -103,9 +142,44 @@ final class Company extends SnipeModel
     ];
 
     /**
+     * Advanced-search filterable fields.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function filterableFields(): array
+    {
+        return [
+            [
+                'field' => 'parent',
+                'type' => 'fk',
+                'column' => 'parent_id',
+                'endpoint' => 'companies',
+                'label' => trans('admin/companies/table.parent'),
+            ],
+            [
+                'field' => 'created_by',
+                'type' => 'fk',
+                'column' => 'created_by',
+                'endpoint' => 'users',
+                'label' => trans('general.created_by'),
+            ],
+            [
+                'field' => 'created_at',
+                'type' => 'date-range',
+                'label' => trans('general.created_at'),
+            ],
+            [
+                'field' => 'updated_at',
+                'type' => 'date-range',
+                'label' => trans('general.updated_at'),
+            ],
+        ];
+    }
+
+    /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         'name',
@@ -115,6 +189,10 @@ final class Company extends SnipeModel
         'email',
         'tag_color',
         'notes',
+        'webhook_selected',
+        'webhook_endpoint',
+        'webhook_channel',
+        'webhook_botname',
     ];
 
     /**
@@ -127,6 +205,54 @@ final class Company extends SnipeModel
      * @var array<int, array<int>>
      */
     private static array $companyIdsCache = [];
+
+    /**
+     * Per-process memoization for Schema::hasColumn(). Keyed by "table::column".
+     * Called on every row from isCurrentUserHasAccess() and every scoped query
+     * from scopeCompanyablesDirectly(). Laravel 12 does not cache hasColumn, so
+     * without this each call issues a separate information_schema.columns query.
+     * Schema cannot change inside a request, so a plain static map is enough.
+     * Reset in tests via flushCompanyColumnCache(). Reported in #19918.
+     *
+     * @var array<string, bool>
+     */
+    private static array $hasCompanyColumnCache = [];
+
+    /**
+     * Per-request memoization for User-target visibility in isCurrentUserHasAccess().
+     * Keyed by "actor_id::target_id" because CompanyableScope resolves against the
+     * currently authenticated user. Transformers call Gate::allows() per row for
+     * every User reference (created_by, assigned_to, manager, etc.), and without
+     * this each call issues the FMCS pivot-subquery exists() check again against
+     * the same target id. Reset in tests via flushUserVisibilityCache(). #19918.
+     *
+     * @var array<string, bool>
+     */
+    private static array $userIsVisibleCache = [];
+
+    /**
+     * Return hasColumn($table, $column) from the per-process memo. Only
+     * consulted inside the FMCS hot path, which only ever asks about the
+     * company_id column, but the signature stays generic so the two call
+     * sites can share one entry.
+     */
+    private static function tableHasCompanyColumn(string $table, string $column = 'company_id'): bool
+    {
+        return self::$hasCompanyColumnCache[$table.'::'.$column]
+            ??= Schema::hasColumn($table, $column);
+    }
+
+    /**
+     * Return whether $target is visible to the current actor, from the
+     * per-request memo. Falls back to the FMCS pivot-subquery exists()
+     * check on first lookup. Only called from the User branch of
+     * isCurrentUserHasAccess() with an authenticated non-superuser actor.
+     */
+    private static function userIsVisibleToActor(int $actorId, int $targetId): bool
+    {
+        return self::$userIsVisibleCache[$actorId.'::'.$targetId]
+            ??= User::where('users.id', $targetId)->exists();
+    }
 
     /**
      * Return the current user's company IDs by querying the pivot table directly.
@@ -177,6 +303,25 @@ final class Company extends SnipeModel
     public static function flushCompanyIdsCache(): void
     {
         self::$companyIdsCache = [];
+    }
+
+    /**
+     * Reset the per-process hasColumn memo. Called from TestCase::setUp(). The
+     * schema is stable at runtime, but migrations can add or drop columns in
+     * tests, so wipe between cases.
+     */
+    public static function flushCompanyColumnCache(): void
+    {
+        self::$hasCompanyColumnCache = [];
+    }
+
+    /**
+     * Reset the per-request user-visibility memo. Called from TestCase::setUp()
+     * for the same test-isolation reason as flushCompanyIdsCache().
+     */
+    public static function flushUserVisibilityCache(): void
+    {
+        self::$userIsVisibleCache = [];
     }
 
     /**
@@ -249,7 +394,7 @@ final class Company extends SnipeModel
 
             $company->use_text = $breadcrumb;
             $company->use_image = ($company->image)
-                ? Storage::disk('public')->url('companies/'.$company->image)
+                ? Storage::disk('public')->url(FileStorage::Companies->publicPath().$company->image)
                 : null;
             $results[] = $company;
 
@@ -348,14 +493,18 @@ final class Company extends SnipeModel
             return true;
         }
 
-        // Again, where would this happen? But check that $companyable is not a string
-        if (! is_string($companyable)) {
+        // Skip the hasColumn early-return for User targets. users.company_id
+        // was renamed to legacy_company_id, so hasColumn would now return false
+        // for every User and short-circuit the per-target check further down
+        // (which is the back-patch for #19187). User targets defer to
+        // CompanyableScope in the auth block below.
+        if (! is_string($companyable) && ! ($companyable instanceof User)) {
             $company_table = $companyable->getModel()->getTable();
             try {
                 // This is primarily for the gate:allows-check in location->isDeletable()
                 // Locations don't have a company_id so without this it isn't possible to delete locations with FullMultipleCompanySupport enabled
                 // because this function is called by SnipePermissionsPolicy->before()
-                if (! Schema::hasColumn($company_table, 'company_id')) {
+                if (! self::tableHasCompanyColumn($company_table)) {
                     return true;
                 }
 
@@ -378,17 +527,28 @@ final class Company extends SnipeModel
             // per-target path, which left actors able to see users they
             // couldn't then edit. One check, one query, same logic as the list.
             if ($companyable instanceof User) {
-                return User::where('users.id', $companyable->id)->exists();
+                return self::userIsVisibleToActor(auth()->id(), (int) $companyable->id);
             }
 
             $userCompanyIds = self::getCurrentUserCompanyIds();
 
-            // Empty pivot = unrestricted (legacy no-company users). The pivot
-            // is the sole source of truth for membership now that the
-            // company_user table migration has run; the old scalar
-            // users.company_id column is not consulted here.
+            // Empty-pivot actor: route through null_company_is_floater to match
+            // the query scope's behavior for pivotless callers. Previously this
+            // branch returned true unconditionally, which let empty-pivot users
+            // act on rows their list queries would have hidden — the actual
+            // GHSA-8hq6-r8cw-gqwh bypass. This mirrors
+            // scopeCompanyablesDirectly()'s empty-pivot branches for
+            // companyable-table queries:
+            //   - Floater on: unrestricted (matches `return $query`).
+            //   - Floater off: null-company items only (matches `whereNull($column)`).
+            // Company targets never reach here — the tables-without-company_id
+            // early exit above returns true regardless of actor state.
             if (empty($userCompanyIds)) {
-                return true;
+                if (Setting::getSettings()->null_company_is_floater) {
+                    return true;
+                }
+
+                return is_null($companyable->company_id ?? null);
             }
 
             $companyable_company_id = ($companyable instanceof Company)
@@ -417,9 +577,9 @@ final class Company extends SnipeModel
             return $requestedIds;
         }
 
-        $current_user = auth()->user();
-
-        if ($current_user->isSuperUser()) {
+        // CLI contexts (snipeit:import, scheduled tasks) run without an
+        // auth user.
+        if (! Auth::hasUser() || auth()->user()->isSuperUser()) {
             return $requestedIds;
         }
 
@@ -438,6 +598,34 @@ final class Company extends SnipeModel
         return ! self::isFullMultipleCompanySupportEnabled()
             || auth()->user()->isSuperUser()
             || ! empty(self::getCurrentUserCompanyIds());
+    }
+
+    /**
+     * On hard-delete, wipe the image file. Soft-delete leaves it alone so a
+     * subsequent restore comes back with its image intact.
+     */
+    protected static function booted(): void
+    {
+        self::forceDeleted(function (self $company) {
+            if ($company->image) {
+                try {
+                    Storage::disk('public')->delete(FileStorage::Companies->publicPath().$company->image);
+                } catch (\Exception $e) {
+                    Log::info($e->getMessage());
+                }
+            }
+
+            foreach ($company->uploads as $upload) {
+                if (($path = $upload->uploads_file_path()) !== null) {
+                    try {
+                        Storage::delete($path);
+                    } catch (\Exception $e) {
+                        Log::info($e->getMessage());
+                    }
+                }
+                $upload->delete();
+            }
+        });
     }
 
     /**
@@ -488,35 +676,18 @@ final class Company extends SnipeModel
      * on the index page. Hierarchy is metadata about a row the user already sees,
      * not an access decision, so unscoping here is semantically correct too.
      */
-    public function parent()
+    public function parent(): BelongsTo
     {
-        return $this->belongsTo(self::class, 'parent_id')->withoutGlobalScopes();
+        return $this->belongsTo(self::class, 'parent_id')->withoutGlobalScopes([CompanyableScope::class]);
     }
 
     /**
      * Child companies. The one-level-deep validator on parent_id guarantees
      * children of a child cannot be created, so this is the full descendant set.
-     * See parent() above for why the global scope is dropped.
      */
     public function children()
     {
-        return $this->hasMany(self::class, 'parent_id')->withoutGlobalScopes();
-    }
-
-    /**
-     * Sort the company list by the parent company's name. Left join so that
-     * top-level companies (parent_id IS NULL) still appear in the results.
-     *
-     * Use addSelect (not select) so prior withCount subqueries on the query
-     * survive — select() replaces the whole columns list and would strip the
-     * eager *_count columns, forcing isDeletable() and the transformer into a
-     * 7-query-per-row N+1.
-     */
-    public function scopeOrderParent($query, $order)
-    {
-        return $query->leftJoin('companies as parent_co', 'companies.parent_id', '=', 'parent_co.id')
-            ->addSelect('companies.*')
-            ->orderBy('parent_co.name', $order);
+        return $this->hasMany(self::class, 'parent_id')->withoutGlobalScopes([CompanyableScope::class]);
     }
 
     public function assets()
@@ -579,6 +750,21 @@ final class Company extends SnipeModel
     private static function scopeCompanyablesDirectly($query, $column = 'company_id', $table_name = null)
     {
         $companyIds = self::getCurrentUserCompanyIds();
+
+        // Location scoping is opt-in even under FMCS: setting
+        // scope_locations_fmcs = 0 tells Snipe-IT that locations are meant
+        // to be shared across tenants. Without this short-circuit the
+        // global scope still filters locations by the caller's pivot
+        // memberships, which hides null-company locations from every
+        // non-superuser (strict mode) and breaks Location::find() lookups
+        // on the checkin / checkout / audit paths that were tightened in
+        // v8.7.0. CompanyableTrait::canCheckoutTo() and
+        // LocationsController::store already respect this setting; the
+        // global scope needs to as well.
+        if ($query->getModel()->getTable() === 'locations'
+            && ! Setting::getSettings()->scope_locations_fmcs) {
+            return $query;
+        }
 
         // If we are scoping the companies table itself, look for the company.id
         if ($query->getModel()->getTable() == 'companies') {
@@ -643,7 +829,7 @@ final class Company extends SnipeModel
         }
 
         // If the column exists in the table, use it to scope the query
-        if ($query && $query->getModel() && Schema::hasColumn($query->getModel()->getTable(), $column)) {
+        if ($query && $query->getModel() && self::tableHasCompanyColumn($query->getModel()->getTable(), $column)) {
             $table = ($table_name) ? $table_name.'.' : $query->getModel()->getTable().'.';
 
             if (empty($companyIds)) {
@@ -652,17 +838,28 @@ final class Company extends SnipeModel
                     return $query;
                 }
 
+                // action_logs: route through the compound rule so the
+                // per-item-type dispatch still applies.
+                if ($query->getModel()->getTable() === 'action_logs') {
+                    return Actionlog::applyCrossCompanyScope($query, []);
+                }
+
                 return $query->whereNull($table.$column);
             }
 
-            // action_logs: a NULL company_id means the logged object (AssetModel, Company, etc.)
-            // has no company_id column of its own. Those are global objects, visible to all users,
-            // so their log entries should not be hidden by the company filter.
+            // action_logs has its own compound visibility rule:
+            //   - rows whose company_id matches the caller are always visible
+            //   - rows with NULL company_id dispatch by item_type (user-pivot
+            //     match for User-item, current-owner match for tenant-scoped
+            //     items like Asset/License/..., plain cross-company allow for
+            //     global-config types like AssetModel/Category/Manufacturer).
+            // The full tree lives alongside the model it describes so any new
+            // tenant-scoped item_type is a one-line addition to the map in
+            // Actionlog, not a hunt through Company. Covers GHSA-mch3-g6rh-gj22
+            // (User-item PII) and GHSA-m955-p5pg-78mv (tenant-scoped NULL-company
+            // historical rows).
             if ($query->getModel()->getTable() === 'action_logs') {
-                return $query->where(function ($q) use ($table, $column, $companyIds) {
-                    $q->whereIn($table.$column, $companyIds)
-                        ->orWhereNull($table.$column);
-                });
+                return Actionlog::applyCrossCompanyScope($query, $companyIds);
             }
 
             // Floater: null-company items are visible to users from any company.
@@ -740,17 +937,8 @@ final class Company extends SnipeModel
         }
     }
 
-    /**
-     * Query builder scope to order on the user that created it.
-     *
-     * Use addSelect (not select) so prior withCount subqueries on the query
-     * survive — see scopeOrderParent() for the same rationale.
-     */
-    public function scopeOrderByCreatedBy($query, $order)
+    public function newEloquentBuilder($query): CompanyQueryBuilder
     {
-        return $query->leftJoin('users as admin_sort', 'companies.created_by', '=', 'admin_sort.id')
-            ->addSelect('companies.*')
-            ->orderBy('admin_sort.first_name', $order)
-            ->orderBy('admin_sort.last_name', $order);
+        return new CompanyQueryBuilder($query);
     }
 }

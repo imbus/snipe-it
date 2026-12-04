@@ -20,7 +20,7 @@ class ConsumableImporter extends ItemImporter
         // pattern: absent CSV columns stay out of $this->item so update mode
         // preserves the DB value, and present-but-empty cells land as null
         // so update mode clears the DB value. The base sanitize's reject-empty
-        // pass is suppressed via the sanitizeItemForStoring override below.
+        // pass is disabled by $rejectEmptyOnUpdate on ItemImporter.
         $this->item = [];
 
         // Shared lookup fields. Present-and-empty clears the FK; absent
@@ -58,6 +58,8 @@ class ConsumableImporter extends ItemImporter
         $this->setItemFromCsvIfPresent($row, 'min_amt');
         $this->setItemFromCsvIfPresent($row, 'qty', 'quantity');
         $this->setItemFromCsvIfPresent($row, 'requestable');
+        $this->setItemFromCsvIfPresent($row, 'archived');
+        $this->setItemFromCsvIfPresent($row, 'auto_consume_on_checkout');
         $this->setItemFromCsvIfPresent($row, 'item_no');
 
         if ($this->csvRowHas($row, 'purchase_date')) {
@@ -90,17 +92,6 @@ class ConsumableImporter extends ItemImporter
         $this->item['created_by'] = $this->created_by;
 
         $this->createConsumableIfNotExists($row);
-    }
-
-    /**
-     * Override the base sanitize to skip the reject-empty pass. See handle()
-     * above for the matching item-population.
-     *
-     * @SuppressWarnings(PHPMD.UnusedFormalParameter)
-     */
-    protected function sanitizeItemForStoring($model, $updating = false)
-    {
-        return collect($this->item)->only($model->getFillable())->toArray();
     }
 
     /**
@@ -170,7 +161,11 @@ class ConsumableImporter extends ItemImporter
     private function maybeCheckoutConsumable(Consumable $consumable): void
     {
         $target = $this->item['checkout_target'] ?? null;
-        if (! $target || ! ($target instanceof User)) {
+        if (! $target) {
+            return;
+        }
+
+        if (! $this->targetPermittedByContract(Consumable::class, $target, trans('general.consumable'), $consumable->name)) {
             return;
         }
 
@@ -195,6 +190,7 @@ class ConsumableImporter extends ItemImporter
             'created_by' => $this->created_by,
             'assigned_to' => $target->id,
             'note' => 'Checkout from CSV Importer',
+            'consumed_at' => $consumable->auto_consume_on_checkout ? now() : null,
         ]);
 
         event(new CheckoutableCheckedOut(
@@ -208,5 +204,6 @@ class ConsumableImporter extends ItemImporter
         ));
 
         $this->log('Consumable '.$consumable->name.' checked out to '.($target->username ?? $target->id));
+        $this->maybeSendWelcomeEmail($target);
     }
 }

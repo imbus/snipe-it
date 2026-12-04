@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\FileStorage;
 use App\Http\Requests\ImageUploadRequest;
 use App\Models\Actionlog;
 use App\Models\Asset;
@@ -17,6 +18,7 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 /**
@@ -80,6 +82,19 @@ class ProfileController extends Controller
         }
 
         if (Gate::allows('self.edit_location') && (! config('app.lock_passwords'))) {
+            /*
+             * Check that the location they're trying to update is one they have access to.
+             */
+            Validator::make(
+                [
+                    'location_id' => $request->input('location_id'),
+                    'company_ids' => $user->companies()->pluck('companies.id')->toArray(),
+                ],
+                [
+                    'location_id' => 'nullable|integer|exists:locations,id|fmcs_location',
+                ],
+            )->validate();
+
             $user->location_id = $request->input('location_id');
         }
 
@@ -228,10 +243,17 @@ class ProfileController extends Controller
             + $show_user->assets->flatMap->licenses->count()
             + $show_user->assets->flatMap->assignedAccessories->count();
 
+        // Users printing their own inventory always see their own items,
+        // regardless of the class-level view permission for each resource.
         return view('users.print')
             ->with('users', [$show_user])
             ->with('indirectItemsCount', $indirectItemsCount)
-            ->with('settings', Setting::getSettings());
+            ->with('settings', Setting::getSettings())
+            ->with('canViewAssets', true)
+            ->with('canViewLicenses', true)
+            ->with('canViewAccessories', true)
+            ->with('canViewConsumables', true)
+            ->with('canViewComponents', true);
     }
 
     /**
@@ -278,17 +300,17 @@ class ProfileController extends Controller
         // EULA without holding users.view. Anyone else falls back to the
         // regular view-user permission check.
         $isOwnAcceptance = $logentry->target_type === User::class
-            && (int) $logentry->target_id === (int) auth()->id();
+            && (int) $logentry->target_id === auth()->id();
 
         if (! $isOwnAcceptance) {
             $this->authorize('view', $logentry->target);
         }
 
         if (config('filesystems.default') == 's3_private') {
-            return redirect()->away(Storage::disk('s3_private')->temporaryUrl('private_uploads/eula-pdfs/'.$filename, now()->addMinutes(5)));
+            return redirect()->away(Storage::disk('s3_private')->temporaryUrl(FileStorage::EulaPdfs->privateStorageKey().$filename, now()->addMinutes(5)));
         }
 
-        if (Storage::exists('private_uploads/eula-pdfs/'.$filename)) {
+        if (Storage::exists(FileStorage::EulaPdfs->privateStorageKey().$filename)) {
             return response()->download(config('app.private_uploads').'/eula-pdfs/'.$filename);
         }
 

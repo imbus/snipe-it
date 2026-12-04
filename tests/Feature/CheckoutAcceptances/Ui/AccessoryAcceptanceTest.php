@@ -10,10 +10,17 @@ use App\Models\User;
 use App\Notifications\AcceptanceItemAcceptedNotification;
 use App\Notifications\AcceptanceItemDeclinedNotification;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
 class AccessoryAcceptanceTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Storage::fake();
+    }
+
     public function test_can_accept_accessory_checkout()
     {
         $assignee = User::factory()->create();
@@ -87,7 +94,7 @@ class AccessoryAcceptanceTest extends TestCase
     {
         Notification::fake();
 
-        $this->settings->enableAlertEmail();
+        $this->settings->enableAdminCC();
 
         $acceptance = CheckoutAcceptance::factory()
             ->pending()
@@ -120,7 +127,7 @@ class AccessoryAcceptanceTest extends TestCase
     {
         Notification::fake();
 
-        $this->settings->enableAlertEmail();
+        $this->settings->enableAdminCC();
 
         $acceptance = CheckoutAcceptance::factory()
             ->pending()

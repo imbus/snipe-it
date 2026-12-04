@@ -10,7 +10,6 @@ use App\Models\CustomField;
 use App\Models\CustomFieldset;
 use App\Models\ReportTemplate;
 use App\Models\User;
-use Illuminate\Support\Facades\Crypt;
 use League\Csv\Reader;
 use PHPUnit\Framework\Attributes\Group;
 use Tests\TestCase;
@@ -103,6 +102,32 @@ class CustomAssetReportTest extends TestCase
             ->post('reports/custom', ['asset_name' => '1', 'asset_tag' => '1', 'serial' => '1'])
             ->assertDontSeeTextInStreamedResponse('Asset A')
             ->assertSeeTextInStreamedResponse('Asset B');
+    }
+
+    public function test_user_company_column_lists_every_assignee_company_alphabetized_and_pipe_joined()
+    {
+        // GH #19568: the user_company column read the legacy scalar
+        // company mirror on the assignee and only rendered ONE company
+        // under FMCS. Report the full company_user pivot set,
+        // alphabetized, pipe-joined.
+        [$companyC, $companyA, $companyB] = Company::factory()->count(3)->sequence(
+            ['name' => 'Zeta Co'],
+            ['name' => 'alpha co'],
+            ['name' => 'Beta Co'],
+        )->create()->all();
+
+        $assignee = User::factory()->create(['first_name' => 'Casey', 'last_name' => 'Multi']);
+        $assignee->companies()->sync([$companyA->id, $companyB->id, $companyC->id]);
+
+        Asset::factory()->assignedToUser($assignee)->create(['name' => 'Assigned Asset']);
+
+        $this->actingAs(User::factory()->superuser()->create())
+            ->post('reports/custom', [
+                'asset_name' => '1',
+                'user_company' => '1',
+            ])
+            ->assertOk()
+            ->assertSeeTextInStreamedResponse('alpha co | Beta Co | Zeta Co');
     }
 
     public function test_can_limit_assets_by_last_check_in()
@@ -228,7 +253,7 @@ class CustomAssetReportTest extends TestCase
         $model = AssetModel::factory()->create(['fieldset_id' => $fieldset->id]);
 
         $asset = Asset::factory()->for($model, 'model')->create(['name' => 'Encrypted Asset']);
-        $asset->{$columnName} = Crypt::encrypt('super-secret-value');
+        $asset->{$columnName} = 'super-secret-value';
         $asset->save();
 
         $user = User::factory()->create([

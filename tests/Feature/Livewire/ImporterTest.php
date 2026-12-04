@@ -23,6 +23,8 @@ class ImporterTest extends TestCase
      */
     protected function writeFakeImportFile(Import $import, string $csvBody = "a,b,c\n1,2,3\n"): void
     {
+        Storage::put('private_uploads/imports/'.$import->file_path, $csvBody);
+
         $path = config('app.private_uploads').'/imports/'.$import->file_path;
         file_put_contents($path, $csvBody);
         $this->fakeImportPaths[] = $path;
@@ -675,9 +677,11 @@ class ImporterTest extends TestCase
         config(['app.lock_passwords' => true]);
 
         $user = User::factory()->canImport()->superuser()->create();
+        $file = Import::factory()->create();
 
         Livewire::actingAs($user)
             ->test(Importer::class)
+            ->set('activeFileId', $file->id)
             ->call('startProcessing')
             ->assertSet('processing', true);
     }

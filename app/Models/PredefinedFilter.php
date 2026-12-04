@@ -2,6 +2,11 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Watson\Validating\ValidatingTrait;
 
 class PredefinedFilter extends Model
 {
@@ -45,6 +50,10 @@ class PredefinedFilter extends Model
 
     public function userHasPermission(User $user, string $action): bool
     {
+        if ($user->isSuperUser()) {
+            return true;
+        }
+
         if ($user->id === $this->created_by) {
             return true;
         }
@@ -70,7 +79,7 @@ class PredefinedFilter extends Model
 
     protected function applyArrayOrScalarFilter(Builder $assets, array $filter, string $key, string $column): void
     {
-        if (!empty($filter[$key])) {
+        if (! empty($filter[$key])) {
             $values = is_array($filter[$key]) ? $filter[$key] : [$filter[$key]];
             $assets->whereIn($column, $values);
         }
@@ -78,18 +87,18 @@ class PredefinedFilter extends Model
 
     protected function applyLikeFilter(Builder $assets, array $filter, string $key, string $column): void
     {
-        if (!empty($filter[$key])) {
-            $assets->where($column, 'LIKE', '%' . $filter[$key] . '%');
+        if (! empty($filter[$key])) {
+            $assets->where($column, 'LIKE', '%'.$filter[$key].'%');
         }
     }
 
     protected function applyDateRangeFilter(Builder $assets, array $filter, string $base): void
     {
-        if (!empty($filter["{$base}_start"])) {
+        if (! empty($filter["{$base}_start"])) {
             $assets->whereDate("{$base}", '>=', $filter["{$base}_start"]);
         }
 
-        if (!empty($filter["{$base}_end"])) {
+        if (! empty($filter["{$base}_end"])) {
             $assets->whereDate("{$base}", '<=', $filter["{$base}_end"]);
         }
     }
@@ -105,7 +114,7 @@ class PredefinedFilter extends Model
         $this->applyArrayOrScalarFilter($assets, $filter, 'model_id', 'model_id');
         $this->applyArrayOrScalarFilter($assets, $filter, 'status_id', 'status_id');
 
-        if (!empty($filter['category_id']) || !empty($filter['manufacturer_id'])) {
+        if (! empty($filter['category_id']) || ! empty($filter['manufacturer_id'])) {
             $assets->leftJoin('models', 'assets.model_id', '=', 'models.id');
             $this->applyArrayOrScalarFilter($assets, $filter, 'category_id', 'models.category_id');
             $this->applyArrayOrScalarFilter($assets, $filter, 'manufacturer_id', 'models.manufacturer_id');
@@ -125,7 +134,7 @@ class PredefinedFilter extends Model
         $this->applyLikeFilter($assets, $filter, 'asset_tag', 'assets.asset_tag');
         $this->applyLikeFilter($assets, $filter, 'serial', 'assets.serial');
 
-        if (!empty($filter['custom_fields']) && is_array($filter['custom_fields'])) {
+        if (! empty($filter['custom_fields']) && is_array($filter['custom_fields'])) {
             foreach ($filter['custom_fields'] as $key => $value) {
                 $assets->where("assets.$key", '=', $value);
             }

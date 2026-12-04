@@ -11,7 +11,7 @@ return [
     'bulk_update' => 'Ակտիվների զանգվածային թարմացում',
     'bulk_update_help' => 'Այս ձևը թույլ է տալիս միաժամանակ թարմացնել մի քանի ակտիվ։ Լրացրեք միայն այն դաշտերը, որոնք անհրաժեշտ է փոխել։ Դատարկ թողած դաշտերը կմնան անփոփոխ։',
     'bulk_update_warn' => 'Դուք պատրաստվում եք խմբագրել մեկ ակտիվի հատկությունները։|Դուք պատրաստվում եք խմբագրել :asset_count ակտիվի հատկությունները։',
-    'bulk_update_with_custom_field' => 'Նշենք, որ ակտիվները :asset_model_count տարբեր տեսակի մոդելներ են։',
+    'bulk_update_with_custom_field' => 'Your selection spans :asset_model_count different asset models. Custom fields below are grouped by model.',
     'bulk_update_model_prefix' => 'Մոդելների վրա
 ',
     'bulk_update_custom_field_unique' => 'Սա եզակի դաշտ է և հնարավոր չէ զանգվածային խմբագրել։Sonnet 4.6',
@@ -59,8 +59,6 @@ return [
     'years' => 'տարիներ',
     'asset_location' => 'Թարմացնել ակտիվի տեղադիրքը',
     'asset_location_update_default_current' => 'Թարմացնել լռելյայն գտնվելու վայրը ԵՎ փաստացի գտնվելու վայրը',
-    'asset_location_update_default' => 'Թարմացնել լռելյայն գտնվելու վայրը',
-    'asset_location_update_actual' => 'Թարմացնել փաստացի գտնվելու վայրը',
     'asset_not_deployable' => 'Այս ակտիվի կարգավիճակը տեղակայելի չէ։ Այս ակտիվը հնարավոր չէ հանձնել։',
     'asset_not_deployable_checkin' => '{1} Այս ակտիվի կարգավիճակը տեղակայելի չէ։ Այս կարգավիճակի պիտակի օգտագործումը կվերադարձնի ակտիվը։|[2,*] Այս ակտիվի կարգավիճակը տեղակայելի չէ։ Այս կարգավիճակի պիտակի օգտագործումը փոփոխություն չի առաջացնի։',
     'asset_deployable' => '{1} Այս ակտիվը կարող է հանձնվել։|[2,*] Այս ակտիվները կարող են հանձնվել։',

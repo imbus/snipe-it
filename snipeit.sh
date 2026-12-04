@@ -266,7 +266,11 @@ install_snipeit () {
     chmod -R 775 "$chmod_dir"
   done
 
+  [ -f "$APP_PATH/storage/oauth-public.key" ] && chmod 660 "$APP_PATH/storage/oauth-public.key"
+  [ -f "$APP_PATH/storage/oauth-private.key" ] && chmod 600 "$APP_PATH/storage/oauth-private.key"
+
   chown -R "$APP_USER":"$apache_group" "$APP_PATH"
+  chmod 640 "$APP_PATH/.env"
 
   echo "* Running composer."
   # We specify the path to composer because CentOS lacks /usr/local/bin in $PATH when using sudo
@@ -321,19 +325,31 @@ rename_default_vhost () {
 }
 
 
-if [[ -f /etc/debian_version || -f /etc/lsb-release ]]; then
-  distro="$(lsb_release -is)"
-  version="$(lsb_release -rs)"
-  codename="$(lsb_release -cs)"
-elif [ -f /etc/os-release ]; then
+# Prefer /etc/os-release because it is the modern cross-distro standard and
+# is always present on every distro this installer supports. Debian 13
+# stopped shipping lsb_release by default (issue #19469), so the old path
+# that shelled out to `lsb_release` produced empty distro/version/codename
+# on a fresh Debian 13 install and broke everything downstream.
+#
+# lsb_release stays as a fallback for very old systems that predate the
+# os-release standard.
+#
+# Order is important below. If /etc/os-release and /etc/centos-release both
+# exist, we are on CentOS 7 and os-release handles it. If only
+# /etc/centos-release exists, we are on CentOS 6 or earlier, which is not
+# parsable, so we assume version 6. /etc/os-release also properly detects
+# Fedora.
+if [ -f /etc/os-release ]; then
   # shellcheck disable=SC1091
   distro="$(source /etc/os-release && echo "$ID")"
   # shellcheck disable=SC1091
   version="$(source /etc/os-release && echo "$VERSION_ID")"
-  #Order is important here.  If /etc/os-release and /etc/centos-release exist, we're on centos 7.
-  #If only /etc/centos-release exist, we're on centos6(or earlier).  Centos-release is less parsable,
-  #so lets assume that it's version 6 (Plus, who would be doing a new install of anything on centos5 at this point..)
-  #/etc/os-release properly detects fedora
+  # shellcheck disable=SC1091
+  codename="$(source /etc/os-release && echo "$VERSION_CODENAME")"
+elif [[ -f /etc/debian_version || -f /etc/lsb-release ]]; then
+  distro="$(lsb_release -is)"
+  version="$(lsb_release -rs)"
+  codename="$(lsb_release -cs)"
 elif [ -f /etc/centos-release ]; then
   distro="centos"
   version="6"
@@ -596,7 +612,11 @@ case $distro in
         # Install for Ubuntu 23.04 and above
         set_fqdn
         set_dbpass
-        tzone=$(cat /etc/timezone)
+        if [ "${version//./}" -ge "2604" ]; then
+            tzone=$(timedatectl show -p Timezone --value)
+        else
+            tzone=$(cat /etc/timezone)
+        fi
 
         echo -n "* Updating installed packages."
         log "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade" & pid=$!
@@ -739,7 +759,7 @@ case $distro in
         progress
 
         echo "* Installing Apache httpd, PHP, MariaDB and other requirements."
-        PACKAGES="cron mariadb-server mariadb-client apache2 libapache2-mod-php8.28.2 php8.2  php8.2-curl php8.2-mysql php8.2-gd php8.2-ldap php8.2-zip php8.2-mbstring php8.2-xml php8.2-bcmath curl git unzip"
+        PACKAGES="cron mariadb-server mariadb-client apache2 libapache2-mod-php8.2 php8.2  php8.2-curl php8.2-mysql php8.2-gd php8.2-ldap php8.2-zip php8.2-mbstring php8.2-xml php8.2-bcmath curl git unzip"
         install_packages
 
         echo "* Configuring Apache."
@@ -1000,7 +1020,7 @@ EOL
         # Install for CentOS/Alma/Redhat 10
         set_fqdn
         set_dbpass
-        tzone=$(timedatectl | grep "Time zone" | awk 'BEGIN { FS"("}; {print $3}');
+        tzone=$(timedatectl show -p Timezone --value);
 
         echo "* Adding EPEL-release repository."
         log "dnf -y install wget epel-release" & pid=$!
@@ -1053,6 +1073,15 @@ EOL
     echo "Your OS was not detected correctly."
     exit 1
 esac
+
+if [[ -z "$tzone" ]]; then
+    echo
+    echo "WARNING: Timezone not detected. Defaulting to UTC. Change it in .env later."
+    echo
+    echo "Press Enter to continue..."
+    read t
+    tzone=UTC
+fi
 
 setupmail=default
 until [[ $setupmail == "yes" ]] || [[ $setupmail == "no" ]]; do

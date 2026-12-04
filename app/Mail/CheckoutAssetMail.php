@@ -20,6 +20,22 @@ class CheckoutAssetMail extends BaseMailable
 
     private bool $firstTimeSending;
 
+    private Asset $item;
+
+    private ?User $admin;
+
+    private mixed $note;
+
+    private mixed $acceptance;
+
+    private ?Setting $settings;
+
+    private mixed $target;
+
+    private string|array|null $last_checkout;
+
+    private string|array|null $expected_checkin;
+
     /**
      * Create a new message instance.
      *
@@ -66,13 +82,11 @@ class CheckoutAssetMail extends BaseMailable
 
     /**
      * Get the mail representation of the notification.
-     *
-     * @param  mixed  $notifiable
      */
     public function content(): Content
     {
         $this->item->load('status');
-        $eula = method_exists($this->item, 'getEula') ? $this->item->getEula() : '';
+        $eula = $this->item->getEula();
         $req_accept = $this->requiresAcceptance();
         $fields = [];
         $customFields = [];
@@ -87,8 +101,8 @@ class CheckoutAssetMail extends BaseMailable
         }
 
         // Check if the item has custom fields associated with it
-        if (($this->item->model) && ($this->item->model->fieldset)) {
-            $fields = $this->item->model->fieldset->fields;
+        if (($this->item->custom_fieldset)) {
+            $fields = $this->item->custom_fieldset->fields;
 
             foreach ($fields as $field) {
                 if (! $field->show_in_email || $field->field_encrypted == '1') {
@@ -123,6 +137,8 @@ class CheckoutAssetMail extends BaseMailable
                 'accept_url' => $accept_url,
                 'last_checkout' => $this->last_checkout,
                 'expected_checkin' => $this->expected_checkin,
+                'location' => $this->getLocation(),
+                'default_location' => $this->getDefaultLocation(),
                 'introduction_line' => $this->introductionLine(),
             ],
         );
@@ -172,8 +188,26 @@ class CheckoutAssetMail extends BaseMailable
         return trans('mail.new_item_checked');
     }
 
-    private function requiresAcceptance(): int|bool
+    private function requiresAcceptance(): bool
     {
-        return method_exists($this->item, 'requireAcceptance') ? $this->item->requireAcceptance() : 0;
+        return $this->item->requireAcceptance();
+    }
+
+    private function getLocation(): ?string
+    {
+        if ($this->target instanceof Asset || $this->target instanceof User) {
+            return $this->target->location?->name;
+        }
+
+        if ($this->target instanceof Location) {
+            return $this->target->name;
+        }
+
+        return null;
+    }
+
+    private function getDefaultLocation(): ?string
+    {
+        return $this->item->defaultLoc?->name;
     }
 }

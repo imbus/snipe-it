@@ -9,7 +9,9 @@
 {{-- Page content --}}
 @section('content')
     <x-container>
-        <x-box name="department">
+        <x-box name="department" sr_only_title>
+
+            <x-slot:table_header>{{ trans('general.departments') }}</x-slot:table_header>
 
             <x-slot:bulkactions>
                 <x-table.bulk-departments />
@@ -18,6 +20,7 @@
             <x-table
                     name="department"
                     show_column_search="false"
+                    show_advanced_search="true"
                     buttons="departmentButtons"
                     fixed_right_number="1"
                     fixed_number="1"
@@ -33,4 +36,8 @@
 @section('moar_scripts')
     @include ('partials.bootstrap-table')
 
+    <x-table.advanced-search
+        tableId="departmentListingTable"
+        :model="\App\Models\Department::class"
+    />
 @stop

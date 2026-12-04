@@ -6,11 +6,13 @@ use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\Company;
 use App\Models\CustomField;
+use App\Models\CustomFieldset;
 use App\Models\Location;
 use App\Models\Statuslabel;
 use App\Models\Supplier;
 use App\Models\User;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\Fluent\AssertableJson;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -33,7 +35,7 @@ class StoreAssetTest extends TestCase
         $rtdLocation = Location::factory()->create();
         $status = Statuslabel::factory()->readyToDeploy()->create();
         $supplier = Supplier::factory()->create();
-        $user = User::factory()->createAssets()->create();
+        $user = User::factory()->createAssets()->checkoutAssets()->create();
         $userAssigned = User::factory()->create();
 
         $response = $this->actingAsForApi($user)
@@ -567,7 +569,7 @@ class StoreAssetTest extends TestCase
     {
         $model = AssetModel::factory()->create();
         $status = Statuslabel::factory()->readyToDeploy()->create();
-        $user = User::factory()->createAssets()->create();
+        $user = User::factory()->createAssets()->checkoutAssets()->create();
         $userAssigned = User::factory()->create();
 
         $this->settings->enableAutoIncrement();
@@ -596,7 +598,7 @@ class StoreAssetTest extends TestCase
 
         [$companyA, $companyB] = Company::factory()->count(2)->create();
 
-        $actorInCompanyA = User::factory()->createAssets()->forCompany($companyA)->create();
+        $actorInCompanyA = User::factory()->createAssets()->checkoutAssets()->forCompany($companyA)->create();
         $targetUserInCompanyB = User::factory()->forCompany($companyB)->create();
 
         $model = AssetModel::factory()->create();
@@ -690,7 +692,7 @@ class StoreAssetTest extends TestCase
         $model = AssetModel::factory()->create();
         $status = Statuslabel::factory()->readyToDeploy()->create();
         $location = Location::factory()->create();
-        $user = User::factory()->createAssets()->create();
+        $user = User::factory()->createAssets()->checkoutAssets()->create();
 
         $this->settings->enableAutoIncrement();
 
@@ -717,7 +719,7 @@ class StoreAssetTest extends TestCase
         $model = AssetModel::factory()->create();
         $status = Statuslabel::factory()->readyToDeploy()->create();
         $asset = Asset::factory()->create();
-        $user = User::factory()->createAssets()->create();
+        $user = User::factory()->createAssets()->checkoutAssets()->create();
 
         $this->settings->enableAutoIncrement();
 
@@ -771,6 +773,69 @@ class StoreAssetTest extends TestCase
             ->assertMessagesContains('serial');
     }
 
+    public function test_asset_store_does_not_lazy_load_custom_field_default_values_per_field()
+    {
+        // Regression test for the N+1 on `CustomField::defaultValue($modelId)`.
+        // The store() controller used to call `AssetModel::find($model_id)`
+        // without eager loading, then iterate `$model->fieldset->fields` and
+        // call `$field->defaultValue($model_id)` inside the loop. Each call
+        // lazy-loaded `$this->defaultValues` which is
+        // `belongsToMany(AssetModel::class, 'models_custom_fields')`, firing
+        // one `SELECT models.*  INNER JOIN models_custom_fields` per field.
+        // custom_fill resolves the defaults together as a column/value map,
+        // so that pivot walk fires once.
+        $this->markIncompleteIfMySQL('Custom Fields tests do not work on MySQL');
+
+        $status = Statuslabel::factory()->readyToDeploy()->create();
+        $superuser = User::factory()->superuser()->create();
+
+        $fieldA = CustomField::factory()->macAddress()->create();
+        $fieldB = CustomField::factory()->ram()->create();
+        $fieldC = CustomField::factory()->cpu()->create();
+
+        $fieldset = CustomFieldset::factory()->create();
+        $fieldset->fields()->attach([
+            $fieldA->id => ['order' => 1, 'required' => false],
+            $fieldB->id => ['order' => 2, 'required' => false],
+            $fieldC->id => ['order' => 3, 'required' => false],
+        ]);
+
+        $model = AssetModel::factory()->create(['fieldset_id' => $fieldset->id]);
+        $model->defaultValues()->attach([
+            $fieldA->id => ['default_value' => 'aa:bb:cc:dd:ee:ff'],
+            $fieldB->id => ['default_value' => 'default-ram'],
+            $fieldC->id => ['default_value' => 'default-cpu'],
+        ]);
+
+        DB::enableQueryLog();
+
+        $this->actingAsForApi($superuser)
+            ->postJson(route('api.assets.store'), [
+                'model_id' => $model->id,
+                'status_id' => $status->id,
+                'asset_tag' => 'n-plus-one-probe',
+            ])
+            ->assertStatusMessageIs('success');
+
+        $queries = DB::getQueryLog();
+        DB::disableQueryLog();
+
+        // Count queries that walk the models_custom_fields pivot from the
+        // CustomField::defaultValue() side. Pre-fix fired once per custom
+        // field (three times here). Post-fix fires once, from the eager
+        // load in custom_fill. Threshold is one, more
+        // than that means the lazy-load pattern crept back in.
+        $pivotWalks = collect($queries)
+            ->filter(fn ($q) => str_contains($q['query'], 'models_custom_fields'))
+            ->count();
+
+        $this->assertLessThanOrEqual(
+            1,
+            $pivotWalks,
+            'Asset store fired '.$pivotWalks.' models <-> models_custom_fields pivot queries. Expected at most 1 (the eager load upfront).'
+        );
+    }
+
     public function test_encrypted_custom_field_can_be_stored()
     {
         $this->markIncompleteIfMySQL('Custom Fields tests do not work on MySQL');
@@ -788,11 +853,12 @@ class StoreAssetTest extends TestCase
                 'asset_tag' => '1234',
             ])
             ->assertStatusMessageIs('success')
+            ->assertJsonPath('payload.'.$field->db_column_name(), 'This is encrypted field')
             ->assertOk()
             ->json();
 
         $asset = Asset::findOrFail($response['payload']['id']);
-        $this->assertEquals('This is encrypted field', Crypt::decrypt($asset->{$field->db_column_name()}));
+        $this->assertEquals('This is encrypted field', Crypt::decrypt($asset->getRawOriginal($field->db_column_name())));
     }
 
     public function test_encrypted_custom_field_validation_passes()
@@ -821,9 +887,9 @@ class StoreAssetTest extends TestCase
             ->json();
 
         $asset = Asset::findOrFail($response['payload']['id']);
-        $this->assertEquals('Thisisencryptedfield', Crypt::decrypt($asset->{$alphaField->db_column_name()}));
-        $this->assertEquals('1234567890', Crypt::decrypt($asset->{$numericField->db_column_name()}));
-        $this->assertEquals('poop@poop.com', Crypt::decrypt($asset->{$emailField->db_column_name()}));
+        $this->assertEquals('Thisisencryptedfield', Crypt::decrypt($asset->getRawOriginal($alphaField->db_column_name())));
+        $this->assertEquals('1234567890', Crypt::decrypt($asset->getRawOriginal($numericField->db_column_name())));
+        $this->assertEquals('poop@poop.com', Crypt::decrypt($asset->getRawOriginal($emailField->db_column_name())));
     }
 
     public function test_encrypted_custom_field_validation_fails()
@@ -837,7 +903,6 @@ class StoreAssetTest extends TestCase
         $fields = [$alphaField, $numericField, $emailField];
         $superuser = User::factory()->superuser()->create();
         $assetData = Asset::factory()->hasMultipleCustomFields($fields)->make();
-        $cleaned_name = trim(preg_replace('/_+|snipeit|\d+/', ' ', $alphaField->db_column_name()));
 
         $response = $this->actingAsForApi($superuser)
             ->postJson(route('api.assets.store'), [
@@ -847,7 +912,7 @@ class StoreAssetTest extends TestCase
                 'asset_tag' => '1234',
             ])
             ->assertStatusMessageIs('error')
-            ->assertJsonPath('messages.'.$alphaField->db_column_name(), [trans('validation.alpha', ['attribute' => $cleaned_name])])
+            ->assertJsonPath('messages.'.$alphaField->db_column_name(), [trans('validation.alpha', ['attribute' => $alphaField->name])])
             ->assertOk()
             ->json();
     }
@@ -876,7 +941,7 @@ class StoreAssetTest extends TestCase
             ->json();
 
         $asset = Asset::findOrFail($response['payload']['id']);
-        $this->assertEquals('This is encrypted field', Crypt::decrypt($asset->{$field->db_column_name()}));
+        $this->assertEquals('This is encrypted field', Crypt::decrypt($asset->getRawOriginal($field->db_column_name())));
     }
 
     public function test_base64_asset_images()
@@ -901,5 +966,38 @@ class StoreAssetTest extends TestCase
         $image_data = Storage::disk('public')->get(app('assets_upload_path').e($asset->image));
         // $this->assertEquals('3d67fb99a0b6926e350f7b71397525d7a6b936c1', sha1($image_data)); //this doesn't work because the image gets resized - use the resized hash instead
         $this->assertEquals('db2e13ba04318c99058ca429d67777322f48566b', sha1($image_data));
+    }
+
+    public function test_api_rejects_asset_create_without_serial_when_model_requires_serial(): void
+    {
+        $model = AssetModel::factory()->create(['require_serial' => 1]);
+        $status = Statuslabel::factory()->create();
+
+        $this->actingAsForApi(User::factory()->superuser()->create())
+            ->postJson(route('api.assets.store'), [
+                'model_id' => $model->id,
+                'status_id' => $status->id,
+                'asset_tag' => 'NEEDS-SERIAL-1',
+                // 'serial' intentionally omitted
+            ])
+            ->assertStatusMessageIs('error');
+
+        $this->assertDatabaseMissing('assets', ['asset_tag' => 'NEEDS-SERIAL-1']);
+    }
+
+    public function test_api_accepts_asset_create_without_serial_when_model_does_not_require_serial(): void
+    {
+        $model = AssetModel::factory()->create(['require_serial' => 0]);
+        $status = Statuslabel::factory()->create();
+
+        $this->actingAsForApi(User::factory()->superuser()->create())
+            ->postJson(route('api.assets.store'), [
+                'model_id' => $model->id,
+                'status_id' => $status->id,
+                'asset_tag' => 'OPTIONAL-SERIAL-1',
+            ])
+            ->assertStatusMessageIs('success');
+
+        $this->assertDatabaseHas('assets', ['asset_tag' => 'OPTIONAL-SERIAL-1']);
     }
 }

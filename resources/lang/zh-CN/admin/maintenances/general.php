@@ -3,6 +3,7 @@
 return [
     'asset_maintenances' => '资产维护', // not used anymore
     'maintenances' => '维护',
+    'create' => '创建资产维护',
     'edit' => '编辑资产维护信息',
     'delete' => '删除资产维护信息',
     'view' => '查看资产维护详细信息',
@@ -14,10 +15,10 @@ return [
     'hardware_support' => '硬件支持',
     'configuration_change' => '配置更改',
     'pat_test' => '便携式设备测试',
-    'checked_out_to_help' => 'The user, etc that the asset was checked out to at the time of maintenance creation. This is for historical reference and does not affect the current checkout status of the asset.',
-    'show_completed' => 'Show Completed',
-    'show_active' => 'Show Active',
-    'due' => 'Due',
-    'overdue' => 'Overdue',
-    'completed' => 'Completed',
+    'checked_out_to_help' => '创建维护时资产签出给的对象（用户等）。这仅供历史参考，不影响资产当前的签出状态。',
+    'show_completed' => '显示已完成',
+    'show_active' => '显示进行中',
+    'due' => '到期',
+    'overdue' => '逾期',
+    'completed' => '已完成',
 ];

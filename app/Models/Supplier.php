@@ -2,7 +2,10 @@
 
 namespace App\Models;
 
+use App\Enums\FileStorage;
 use App\Http\Traits\UniqueUndeletedTrait;
+use App\Models\Builders\SupplierQueryBuilder;
+use App\Models\Contracts\Importable;
 use App\Models\Traits\HasUploads;
 use App\Models\Traits\Loggable;
 use App\Models\Traits\Searchable;
@@ -12,9 +15,14 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Watson\Validating\ValidatingTrait;
 
-class Supplier extends SnipeModel
+/**
+ * @mixin IdeHelperSupplier
+ */
+class Supplier extends SnipeModel implements Importable
 {
     use HasFactory;
     use HasUploads;
@@ -39,6 +47,7 @@ class Supplier extends SnipeModel
         'country' => 'min:2|max:191|nullable',
         'zip' => 'max:10|nullable',
         'url' => 'sometimes|url|nullable|string|max:250',
+        'tag_color' => ['nullable', 'regex:/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/'],
     ];
 
     /**
@@ -70,9 +79,38 @@ class Supplier extends SnipeModel
     protected $searchableRelations = [];
 
     /**
+     * Advanced-search filterable fields. Suppliers have no company_id or
+     * other model-level FKs beyond created_by.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function filterableFields(): array
+    {
+        return [
+            [
+                'field' => 'created_by',
+                'type' => 'fk',
+                'column' => 'created_by',
+                'endpoint' => 'users',
+                'label' => trans('general.created_by'),
+            ],
+            [
+                'field' => 'created_at',
+                'type' => 'date-range',
+                'label' => trans('general.created_at'),
+            ],
+            [
+                'field' => 'updated_at',
+                'type' => 'date-range',
+                'label' => trans('general.updated_at'),
+            ],
+        ];
+    }
+
+    /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = ['name', 'address', 'address2', 'city', 'state', 'country', 'zip', 'phone', 'fax', 'email', 'contact', 'url', 'tag_color', 'notes'];
 
@@ -92,6 +130,20 @@ class Supplier extends SnipeModel
     }
 
     /**
+     * Whether the sidebar info-panel disclosure for this supplier has
+     * anything to reveal. Gates the "+" button so rows with only a name
+     * don't offer an empty expander.
+     */
+    public function hasInfoPanelDetails(): bool
+    {
+        return (bool) ($this->contact
+            || $this->phone
+            || $this->email
+            || $this->url
+            || trim($this->present()->displayAddress()));
+    }
+
+    /**
      * On delete (soft or force), null out the `default_supplier_id`
      * pointers on any accessory / consumable / component that used this
      * supplier as its "typical supplier" template. Historical Orders
@@ -105,6 +157,32 @@ class Supplier extends SnipeModel
             Accessory::where('default_supplier_id', $supplier->id)->update(['default_supplier_id' => null]);
             Consumable::where('default_supplier_id', $supplier->id)->update(['default_supplier_id' => null]);
             Component::where('default_supplier_id', $supplier->id)->update(['default_supplier_id' => null]);
+        });
+
+        // On hard-delete, wipe the image file and Files-tab attachments.
+        // Soft-delete leaves everything alone so a restore comes back
+        // with the image + files intact. The attachment action_log rows
+        // get soft-deleted (not hard-deleted) so the audit trail of what
+        // was attached-and-when survives even after the parent is gone.
+        static::forceDeleted(function (self $supplier) {
+            if ($supplier->image) {
+                try {
+                    Storage::disk('public')->delete(FileStorage::Suppliers->publicPath().$supplier->image);
+                } catch (\Exception $e) {
+                    Log::info($e->getMessage());
+                }
+            }
+
+            foreach ($supplier->uploads as $upload) {
+                if (($path = $upload->uploads_file_path()) !== null) {
+                    try {
+                        Storage::delete($path);
+                    } catch (\Exception $e) {
+                        Log::info($e->getMessage());
+                    }
+                }
+                $upload->delete();
+            }
         });
     }
 
@@ -259,11 +337,8 @@ class Supplier extends SnipeModel
         return $url;
     }
 
-    /**
-     * Query builder scope to order on the user that created it
-     */
-    public function scopeOrderByCreatedByName($query, $order)
+    public function newEloquentBuilder($query): SupplierQueryBuilder
     {
-        return $query->leftJoin('users as admin_sort', 'suppliers.created_by', '=', 'admin_sort.id')->select('suppliers.*')->orderBy('admin_sort.first_name', $order)->orderBy('admin_sort.last_name', $order);
+        return new SupplierQueryBuilder($query);
     }
 }

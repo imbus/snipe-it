@@ -2,7 +2,6 @@
 
 namespace App\Models\Traits;
 
-use App\Models\Actionlog;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Setting;
@@ -27,6 +26,11 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
  */
 trait HasOrders
 {
+    protected static function shouldAutoCreateInventory(): bool
+    {
+        return true;
+    }
+
     /**
      * Hook a model lifecycle listener so that force-deleting an
      * inventory row (Accessory / Consumable / Component / Asset /
@@ -39,8 +43,8 @@ trait HasOrders
      */
     protected static function bootHasOrders(): void
     {
-        static::deleting(function ($model) {
-            if (! method_exists($model, 'isForceDeleting') || ! $model->isForceDeleting()) {
+        static::deleting(function (self $model) {
+            if (! $model->isForceDeleting()) {
                 return;
             }
 
@@ -48,6 +52,41 @@ trait HasOrders
                 ->where('item_id', $model->id)
                 ->delete();
         });
+
+        if (static::shouldAutoCreateInventory()) {
+            static::created(function (self $model): void {
+                $initialQty = (int) ($model->getAttributes()['qty'] ?? 0);
+
+                if ($initialQty <= 0) {
+                    return;
+                }
+
+                $currency = $model->location?->currency ?: Setting::getSettings()?->default_currency;
+
+                $order = new Order([
+                    'order_number' => null,
+                    'supplier_id' => null,
+                    'company_id' => $model->company_id,
+                    'purchase_date' => null,
+                    'currency' => $currency,
+                ]);
+                $order->created_by = $model->created_by ?? auth()->id();
+                $order->save();
+
+                $orderItem = new OrderItem([
+                    'order_id' => $order->id,
+                    'item_type' => static::class,
+                    'item_id' => $model->id,
+                    'qty' => $initialQty,
+                    'price' => null,
+                ]);
+                $orderItem->created_by = $model->created_by ?? auth()->id();
+                $orderItem->save();
+
+                // Note: all 'HasOrders' objects are also 'Loggable' - so this is OK
+                $model->setOrderItem($orderItem);
+            });
+        }
     }
 
     public function orderItems(): MorphMany
@@ -75,11 +114,11 @@ trait HasOrders
 
     /**
      * Count of distinct Orders this item has been *purchased* on. Feeds
-     * the info-panel's "Total Orders" row and the Orders-tab badge.
-     * Filters to lines with positive qty so corrections / consumption
-     * events (0- or negative-qty OrderItems) don't inflate the count —
-     * those aren't purchases, and treating them as such was misleading
-     * when a lifecycle had more corrections than actual acquisitions.
+     * the info-panel's "Total Orders" row. Filters to lines with
+     * positive qty so corrections / consumption events (0- or
+     * negative-qty OrderItems) don't inflate the count. Those aren't
+     * purchases, and treating them as such was misleading when a
+     * lifecycle had more corrections than actual acquisitions.
      * DISTINCT because one Order can carry multiple positive lines for
      * the same item under staggered receipts.
      */
@@ -89,6 +128,29 @@ trait HasOrders
             ->where('order_items.qty', '>', 0)
             ->distinct()
             ->count('orders.id');
+    }
+
+    /**
+     * Row count that the Orders-tab API endpoint will return for this
+     * item. Used by the tab badge so the number next to "Orders"
+     * matches the row count of the table underneath. ordersCount
+     * (distinct Orders) is wrong for this specific surface because
+     * one Order can produce multiple table rows via multi-line
+     * acquisitions, and HasManyThrough's inner join + Order's own
+     * SoftDeletes scope can diverge from the API's leftJoin shape.
+     *
+     * Mirrors the filters applied by OrderItemsController::index,
+     * which excludes OrderItems whose parent Order has no order
+     * number. Those are the initial-inventory anchors written by
+     * this trait's created hook and shouldn't surface as "orders"
+     * in the admin UI alongside real acquisition records.
+     */
+    public function orderItemsCount(): int
+    {
+        return (int) $this->orderItems()
+            ->where('qty', '>', 0)
+            ->whereHas('order', fn ($q) => $q->whereNotNull('order_number'))
+            ->count();
     }
 
     /**
@@ -110,10 +172,12 @@ trait HasOrders
      */
     public function lastOrderDefaults(): ?array
     {
-        $line = $this->orderItems()
-            ->with('order:id,currency,purchase_date,supplier_id')
-            ->latest('id')
-            ->first();
+        $line = $this->relationLoaded('orderItems')
+            ? $this->orderItems->sortByDesc('id')->first()
+            : $this->orderItems()
+                ->with('order:id,currency,purchase_date,supplier_id')
+                ->latest('id')
+                ->first();
 
         if ($line) {
             return [
@@ -137,6 +201,63 @@ trait HasOrders
             'purchase_date' => null,
             'supplier_id' => $defaultSupplier !== null ? (int) $defaultSupplier : null,
         ];
+    }
+
+    /**
+     * Batch version of lastOrderDefaults()['unit_cost'] for a whole
+     * collection of items of the same class. Falls back to each
+     * item's default_purchase_cost when it has no order history.
+     *
+     * @param  iterable<int, self>  $items
+     * @return array<int, string|null> Keyed by item id.
+     */
+    public static function lastUnitCostsFor(iterable $items): array
+    {
+        $ids = [];
+        $defaults = [];
+        foreach ($items as $item) {
+            $id = (int) $item->getKey();
+            if ($id <= 0) {
+                continue;
+            }
+            $ids[$id] = true;
+            if (! array_key_exists($id, $defaults) && $item->default_purchase_cost !== null) {
+                $defaults[$id] = (string) $item->default_purchase_cost;
+            }
+        }
+        $ids = array_keys($ids);
+        if ($ids === []) {
+            return [];
+        }
+
+        $latestOrderItemIds = OrderItem::query()
+            ->where('item_type', static::class)
+            ->whereIn('item_id', $ids)
+            ->groupBy('item_id')
+            ->select('item_id')
+            ->selectRaw('MAX(id) as max_id')
+            ->pluck('max_id')
+            ->all();
+
+        $prices = [];
+        if ($latestOrderItemIds !== []) {
+            $prices = OrderItem::query()
+                ->whereIn('id', $latestOrderItemIds)
+                ->pluck('price', 'item_id')
+                ->all();
+        }
+
+        $out = [];
+        foreach ($ids as $id) {
+            if (array_key_exists($id, $prices) && $prices[$id] !== null) {
+                $out[$id] = (string) $prices[$id];
+
+                continue;
+            }
+            $out[$id] = $defaults[$id] ?? null;
+        }
+
+        return $out;
     }
 
     /**
@@ -346,9 +467,11 @@ trait HasOrders
      */
     public function totalCostSumByCurrency(): array
     {
-        return $this->orderItems()
-            ->with('order:id,currency')
-            ->get()
+        $lines = $this->relationLoaded('orderItems')
+            ? $this->orderItems
+            : $this->orderItems()->with('order:id,currency')->get();
+
+        return $lines
             ->reduce(function (array $carry, OrderItem $line) {
                 if ($line->price === null) {
                     return $carry;
@@ -379,86 +502,14 @@ trait HasOrders
      */
     public function hasConsistentSupplier(): bool
     {
-        return $this->orderItems()
-            ->with('order:id,supplier_id')
-            ->get()
+        $lines = $this->relationLoaded('orderItems')
+            ? $this->orderItems
+            : $this->orderItems()->with('order:id,supplier_id')->get();
+
+        return $lines
             ->map(fn (OrderItem $line) => $line->order?->supplier_id)
             ->filter()
             ->unique()
             ->count() <= 1;
-    }
-
-    /**
-     * Called from the inventory observer's `created` event. When the row
-     * lands with qty > 0, write a placeholder Order + OrderItem to
-     * represent the initial acquisition. Transaction metadata
-     * (supplier_id, purchase_date, purchase_cost, currency, order_number)
-     * only lives on Orders / OrderItems now, form-driven creates enrich
-     * the placeholder via the controller's enrichInitialOrderFromRequest,
-     * and factory / seeder paths fill it via an afterCreating hook.
-     *
-     * qty=0/null is container-only: a bare inventory row with no initial
-     * acquisition. The Order + OrderItem write is skipped entirely,
-     * later adjust-quantity events write their own when stock actually
-     * arrives.
-     *
-     * The create action_log always writes, linked to the OrderItem when
-     * one exists and unlinked (order_item_id = null) for container-only
-     * creates. quantity captures the initial on-hand count so auditors
-     * get a "started with N units" anchor, subsequent QuantityAdjust
-     * logs record deltas rather than running totals.
-     */
-    public function writeInitialInventoryCreate(): void
-    {
-        $initialQty = (int) ($this->getAttributes()['qty'] ?? 0);
-        $orderItem = $this->writeInitialOrderIfStocked($initialQty);
-
-        $log = new Actionlog;
-        $log->item_type = static::class;
-        $log->item_id = $this->id;
-        $log->created_at = date('Y-m-d H:i:s');
-        // See AssetModelObserver::created for the seeder-friendly
-        // auth fallback rationale.
-        $log->created_by = auth()->id() ?? $this->created_by;
-        $log->quantity = $initialQty;
-        $log->order_item_id = $orderItem?->id;
-        if ($this->imported) {
-            $log->setActionSource('importer');
-        }
-        $log->logaction('create');
-    }
-
-    private function writeInitialOrderIfStocked(int $initialQty): ?OrderItem
-    {
-        if ($initialQty <= 0) {
-            return null;
-        }
-
-        $locationCurrency = $this->location?->currency;
-        $currency = ($locationCurrency !== '' && $locationCurrency !== null)
-            ? $locationCurrency
-            : Setting::getSettings()?->default_currency;
-
-        $order = new Order([
-            'order_number' => null,
-            'supplier_id' => null,
-            'company_id' => $this->company_id,
-            'purchase_date' => null,
-            'currency' => $currency,
-        ]);
-        $order->created_by = $this->created_by ?? auth()->id();
-        $order->save();
-
-        $orderItem = new OrderItem([
-            'order_id' => $order->id,
-            'item_type' => static::class,
-            'item_id' => $this->id,
-            'qty' => $initialQty,
-            'price' => null,
-        ]);
-        $orderItem->created_by = $this->created_by ?? auth()->id();
-        $orderItem->save();
-
-        return $orderItem;
     }
 }

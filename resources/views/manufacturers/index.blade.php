@@ -9,7 +9,7 @@
 {{-- Page content --}}
 @section('content')
     <x-container>
-        <x-box>
+        <x-box name="manufacturer" sr_only_title>
 
             @if ($manufacturer_count == 0)
 
@@ -24,6 +24,8 @@
                     </form>
 
               @else
+                <x-slot:table_header>{{ trans('admin/manufacturers/table.asset_manufacturers') }}</x-slot:table_header>
+
                 <x-slot:bulkactions>
                     <x-table.bulk-manufacturers />
                 </x-slot:bulkactions>
@@ -34,6 +36,7 @@
                         buttons="manufacturerButtons"
                         fixed_right_number="1"
                         fixed_number="1"
+                        show_advanced_search="true"
                         api_url="{{ route('api.manufacturers.index') }}"
                         :presenter="\App\Presenters\ManufacturerPresenter::dataTableLayout()"
                         export_filename="export-manufacturers-{{ date('Y-m-d') }}"
@@ -44,6 +47,7 @@
 
             @endif
         </x-box>
+        <x-shiftclick/>
     </x-container>
 @stop
 
@@ -51,4 +55,9 @@
 
 
   @include ('partials.bootstrap-table')
+
+<x-table.advanced-search
+    tableId="manufacturerListingTable"
+    :model="\App\Models\Manufacturer::class"
+/>
 @stop

@@ -2,8 +2,13 @@
 
 namespace App\Models;
 
+use App\Enums\FileStorage;
 use App\Http\Traits\UniqueUndeletedTrait;
+use App\Models\Builders\UserQueryBuilder;
+use App\Models\Contracts\Importable;
 use App\Models\Traits\CompanyableTrait;
+use App\Models\Traits\HasCalendarEvents;
+use App\Models\Traits\HasImageUpload;
 use App\Models\Traits\HasUploads;
 use App\Models\Traits\Loggable;
 use App\Models\Traits\Searchable;
@@ -19,8 +24,10 @@ use Illuminate\Contracts\Translation\HasLocalePreference;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Foundation\Auth\Access\Authorizable;
@@ -29,14 +36,25 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
+use Laravel\Passport\Contracts\OAuthenticatable;
 use Laravel\Passport\HasApiTokens;
 use Watson\Validating\ValidatingTrait;
 
-class User extends SnipeModel implements AuthenticatableContract, AuthorizableContract, CanResetPasswordContract, HasLocalePreference
+/**
+ * @mixin IdeHelperUser
+ */
+class User extends SnipeModel implements AuthenticatableContract, AuthorizableContract, CanResetPasswordContract, HasLocalePreference, Importable, OAuthenticatable
 {
     use CompanyableTrait;
+    use HasCalendarEvents;
     use HasFactory;
+    use HasImageUpload;
     use HasUploads;
+
+    public static function fileStorage(): FileStorage
+    {
+        return FileStorage::Avatars;
+    }
 
     protected $presenter = UserPresenter::class;
 
@@ -61,6 +79,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         'email',
         'activated',
         'permissions',
+        'two_factor_optin',
+        'ldap_import',
     ];
 
     protected $hidden = [
@@ -77,12 +97,42 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
 
     protected $injectUniqueIdentifier = true;
 
-    /**
-     * Transient (non-persisted) ID of the Actionlog entry written by UserObserver::updating()
-     * during the current request. syncCompaniesWithLogging() merges company changes into this
-     * entry instead of creating a separate one, so a single edit session produces one log row.
-     */
-    public ?int $currentUpdateLogId = null;
+    protected $masked_fields = ['password'];
+
+    protected $allowed_fields = [
+        'email',
+        'activated',
+        'first_name',
+        'last_name',
+        'website',
+        'country',
+        'gravatar',
+        'location_id',
+        'phone',
+        'jobtitle',
+        'manager_id',
+        'employee_num',
+        'username',
+        'notes',
+        'ldap_import',
+        'locale',
+        'two_factor_enrolled',
+        'two_factor_optin',
+        'display_name',
+        'department_id',
+        'address',
+        'address2',
+        'city',
+        'state',
+        'zip',
+        'remote',
+        'start_date',
+        'end_date',
+        'autoassign_licenses',
+        'vip',
+        'password',
+        'permissions',
+    ];
 
     protected $fillable = [
         'activated',
@@ -141,8 +191,9 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         'password' => 'required|min:8',
         'locale' => 'max:10|nullable',
         'website' => 'url|nullable|max:191',
-        'manager_id' => 'nullable|exists:users,id|cant_manage_self',
-        'location_id' => 'exists:locations,id|nullable',
+        'manager_id' => 'nullable|exists:users,id|cant_manage_self|non_circular:users,id|fmcs_manager|fmcs_target_compat',
+        'location_id' => 'exists:locations,id|nullable|fmcs_location',
+        'department_id' => 'nullable|integer|exists:departments,id|fmcs_department',
         'start_date' => 'nullable|date_format:Y-m-d',
         'end_date' => 'nullable|date_format:Y-m-d|after_or_equal:start_date',
         'autoassign_licenses' => 'boolean',
@@ -194,6 +245,398 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         'manager' => ['first_name', 'last_name', 'username', 'display_name'],
         'adminuser' => ['first_name', 'last_name', 'display_name'],
     ];
+
+    /**
+     * @return list<string>
+     */
+    protected function maskedLogFields(): array
+    {
+        return $this->masked_fields;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    protected function allowedLogFields(): ?array
+    {
+        return $this->allowed_fields;
+    }
+
+    /**
+     * Advanced-search filterable fields.
+     *
+     * Scope for v1 rollout: direct-column FK dropdowns, date-range
+     * widgets on the four built-in date columns, boolean widgets on
+     * the common user flags.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function filterableFields(): array
+    {
+        return [
+            [
+                // Field name matches the bs-table column.field in
+                // UserPresenter so the modal's auto-generated carrier
+                // input is keyed as `companies`. Backend
+                // applyCustomFilter branches off that exact key.
+                'field' => 'companies',
+                'type' => 'fk',
+                // Column is unused for this entry. User-to-company
+                // runs through the company_user pivot under FMCS, so
+                // applyCustomFilter intercepts the 'companies' key
+                // and emits a semi-join rather than a
+                // legacy_company_id whereIn.
+                'column' => null,
+                'endpoint' => 'companies',
+                'label' => trans('general.company'),
+            ],
+            [
+                'field' => 'groups',
+                'type' => 'fk',
+                // Column is unused for this entry. User-to-group runs
+                // through the users_groups pivot. applyCustomFilter
+                // intercepts the 'groups' key and semi-joins.
+                'column' => null,
+                'endpoint' => 'groups',
+                'label' => trans('general.groups'),
+            ],
+            [
+                'field' => 'location',
+                'type' => 'fk',
+                'column' => 'location_id',
+                'endpoint' => 'locations',
+                'label' => trans('general.location'),
+            ],
+            [
+                'field' => 'department',
+                'type' => 'fk',
+                'column' => 'department_id',
+                'endpoint' => 'departments',
+                'label' => trans('general.department'),
+            ],
+            [
+                'field' => 'manager',
+                'type' => 'fk',
+                'column' => 'manager_id',
+                'endpoint' => 'users',
+                'label' => trans('admin/users/table.manager'),
+            ],
+            [
+                'field' => 'created_by',
+                'type' => 'fk',
+                'column' => 'created_by',
+                'endpoint' => 'users',
+                'label' => trans('general.created_by'),
+            ],
+            [
+                'field' => 'vip',
+                'type' => 'boolean',
+                'label' => trans('admin/users/general.vip_label'),
+            ],
+            [
+                'field' => 'remote',
+                'type' => 'boolean',
+                'label' => trans('admin/users/general.remote'),
+            ],
+            [
+                'field' => 'activated',
+                'type' => 'boolean',
+                'label' => trans('general.login_enabled'),
+            ],
+            [
+                'field' => 'autoassign_licenses',
+                'type' => 'boolean',
+                'label' => trans('general.autoassign_licenses'),
+            ],
+            [
+                'field' => 'ldap_import',
+                'type' => 'boolean',
+                'label' => trans('admin/settings/general.ldap_enabled'),
+            ],
+            [
+                'field' => 'two_factor_enrolled',
+                'type' => 'boolean',
+                'label' => trans('admin/users/general.two_factor_enrolled'),
+            ],
+            [
+                'field' => 'two_factor_optin',
+                'type' => 'boolean',
+                'label' => trans('admin/users/general.two_factor_active'),
+            ],
+            [
+                'field' => 'show_in_list',
+                'type' => 'boolean',
+                'label' => trans('general.show_in_list'),
+            ],
+            // admin / superuser live in the permissions JSON column
+            // rather than as direct columns, so applyCustomFilter
+            // intercepts both keys and inlines the LIKE patterns
+            // UserQueryBuilder's onlyAdminsAndSuperAdmins /
+            // onlySuperAdmins scopes use.
+            [
+                'field' => 'admin',
+                'type' => 'boolean',
+                'label' => trans('general.admin_label'),
+            ],
+            [
+                'field' => 'superuser',
+                'type' => 'boolean',
+                'label' => trans('general.superuser'),
+            ],
+            [
+                'field' => 'assets_count',
+                'type' => 'numeric',
+                'label' => trans('general.assets'),
+            ],
+            [
+                'field' => 'accessories_count',
+                'type' => 'numeric',
+                'label' => trans('general.accessories'),
+            ],
+            [
+                'field' => 'consumables_count',
+                'type' => 'numeric',
+                'label' => trans('general.consumables'),
+            ],
+            [
+                'field' => 'licenses_count',
+                'type' => 'numeric',
+                'label' => trans('general.licenses'),
+            ],
+            [
+                'field' => 'manages_users_count',
+                'type' => 'numeric',
+                'label' => trans('admin/users/table.managed_users'),
+            ],
+            [
+                'field' => 'manages_locations_count',
+                'type' => 'numeric',
+                'label' => trans('admin/users/table.managed_locations'),
+            ],
+            [
+                'field' => 'start_date',
+                'type' => 'date-range',
+                'label' => trans('general.start_date'),
+            ],
+            [
+                'field' => 'end_date',
+                'type' => 'date-range',
+                'label' => trans('general.end_date'),
+            ],
+            [
+                'field' => 'created_at',
+                'type' => 'date-range',
+                'label' => trans('general.created_at'),
+            ],
+            [
+                'field' => 'updated_at',
+                'type' => 'date-range',
+                'label' => trans('general.updated_at'),
+            ],
+            [
+                'field' => 'last_login',
+                'type' => 'date-range',
+                'label' => trans('general.last_login'),
+            ],
+            [
+                'field' => 'activated_at',
+                'type' => 'date-range',
+                'label' => trans('general.activated_at'),
+            ],
+        ];
+    }
+
+    /**
+     * Override hook from Searchable. Routes count-column filter keys
+     * (assets_count, licenses_count, etc.) to correlated subqueries
+     * that mirror the withCount() shape UsersController@index uses to
+     * populate those columns on the API response. Default list
+     * queries never pay the subquery cost. This only runs when a
+     * matching filter key is on the request.
+     *
+     * Semantics match the displayed column exactly:
+     *   - assets_count counts non-trashed assets whose polymorphic
+     *     assigned_type/assigned_to pair points at this user, same
+     *     as the controller's `assets as assets_count` withCount
+     *     with a `withoutTrashed()` closure.
+     *   - accessories_count / consumables_count / licenses_count
+     *     count rows in the pivot tables that the matching
+     *     belongsToMany relation uses.
+     *   - manages_users_count / manages_locations_count count
+     *     records whose `manager_id` points at this user.
+     */
+    protected function applyCustomFilter(\Illuminate\Database\Eloquent\Builder $query, string $filterKey, string $filterValue, string $boolean = 'and'): ?\Illuminate\Database\Eloquent\Builder
+    {
+        // admin / superuser live on the permissions JSON column and
+        // can also be granted via a user's groups. Mirror the LIKE
+        // patterns UserQueryBuilder's onlySuperAdmins /
+        // onlyAdminsAndSuperAdmins scopes use. For a Yes-match we
+        // apply the matching scope. For a No-match we invert: users
+        // whose id does NOT appear in the matching-ids subquery.
+        $permissionBranches = [
+            'superuser' => [
+                'user_patterns' => ['%"superuser":"1"%', '%"superuser":1%'],
+                'group_patterns' => ['%"superuser":"1"%', '%"superuser":1%'],
+            ],
+            'admin' => [
+                'user_patterns' => ['%"superuser":"1"%', '%"superuser":1%', '%"admin":1%', '%"admin":"1"%'],
+                'group_patterns' => ['%"superuser":"1"%', '%"superuser":1%', '%"admin":1%', '%"admin":"1"%'],
+            ],
+        ];
+
+        if (array_key_exists($filterKey, $permissionBranches)) {
+            $normalized = strtolower(trim($filterValue));
+            $trueTokens = ['1', 'true', 'yes'];
+            $falseTokens = ['0', 'false', 'no'];
+            if (! in_array($normalized, array_merge($trueTokens, $falseTokens), true)) {
+                return null;
+            }
+            $wantMatch = in_array($normalized, $trueTokens, true);
+            $patterns = $permissionBranches[$filterKey];
+
+            // Subquery returning user ids that match the permission.
+            // Direct permission on users.permissions OR permission
+            // granted via a user's group.
+            $matchingIds = function ($q) use ($patterns) {
+                $q->from('users')
+                    ->select('users.id')
+                    ->where(function ($inner) use ($patterns) {
+                        foreach ($patterns['user_patterns'] as $i => $p) {
+                            if ($i === 0) {
+                                $inner->where('users.permissions', 'LIKE', $p);
+                            } else {
+                                $inner->orWhere('users.permissions', 'LIKE', $p);
+                            }
+                        }
+                    })
+                    ->orWhereIn('users.id', function ($inner) use ($patterns) {
+                        $inner->from('users_groups')
+                            ->select('users_groups.user_id')
+                            ->whereIn('users_groups.group_id', function ($pg) use ($patterns) {
+                                $pg->from('permission_groups')
+                                    ->select('permission_groups.id')
+                                    ->where(function ($pginner) use ($patterns) {
+                                        foreach ($patterns['group_patterns'] as $i => $p) {
+                                            if ($i === 0) {
+                                                $pginner->where('permission_groups.permissions', 'LIKE', $p);
+                                            } else {
+                                                $pginner->orWhere('permission_groups.permissions', 'LIKE', $p);
+                                            }
+                                        }
+                                    });
+                            });
+                    });
+            };
+
+            $outerBoolean = $boolean === 'or' ? 'orWhere' : 'where';
+            $query->{$outerBoolean}(function ($nested) use ($matchingIds, $wantMatch) {
+                if ($wantMatch) {
+                    $nested->whereIn('users.id', $matchingIds);
+                } else {
+                    $nested->whereNotIn('users.id', $matchingIds);
+                }
+            });
+
+            return $query;
+        }
+
+        // M2M-via-pivot FK filters. 'company' and 'groups' both carry
+        // the usual CSV-of-ids (with optional "null" sentinel) that
+        // Searchable's matchFilterableRelationIds accepts, but the
+        // relationship lives on a pivot table rather than a direct
+        // column on users. Semi-join through the pivot. Null sentinel
+        // matches users with no pivot row (users not in any company /
+        // not in any group).
+        $pivotBranches = [
+            'companies' => ['table' => 'company_user', 'column' => 'company_id'],
+            'groups' => ['table' => 'users_groups', 'column' => 'group_id'],
+        ];
+
+        if (array_key_exists($filterKey, $pivotBranches)) {
+            $parsed = $this->parseIdsAndNullSentinel($filterValue);
+            if ($parsed === null) {
+                return null;
+            }
+            [$ids, $includeNull] = $parsed;
+            $pivot = $pivotBranches[$filterKey];
+
+            $outerBoolean = $boolean === 'or' ? 'orWhere' : 'where';
+            $query->{$outerBoolean}(function ($nested) use ($pivot, $ids, $includeNull) {
+                if (! empty($ids)) {
+                    $nested->whereIn('users.id', function ($q) use ($pivot, $ids) {
+                        $q->from($pivot['table'])
+                            ->whereIn($pivot['table'].'.'.$pivot['column'], $ids)
+                            ->select($pivot['table'].'.user_id');
+                    });
+                }
+                if ($includeNull) {
+                    $nullMatcher = function ($q) use ($pivot) {
+                        $q->whereNotIn('users.id', function ($sub) use ($pivot) {
+                            $sub->from($pivot['table'])->select($pivot['table'].'.user_id');
+                        });
+                    };
+                    if (empty($ids)) {
+                        $nullMatcher($nested);
+                    } else {
+                        $nested->orWhereNotIn('users.id', function ($sub) use ($pivot) {
+                            $sub->from($pivot['table'])->select($pivot['table'].'.user_id');
+                        });
+                    }
+                }
+            });
+
+            return $query;
+        }
+
+        $countBranches = [
+            'assets_count' => fn () => \App\Models\Asset::query()
+                ->whereColumn('assets.assigned_to', 'users.id')
+                ->where('assets.assigned_type', self::class)
+                ->whereNull('assets.deleted_at')
+                ->selectRaw('COUNT(*)'),
+            'accessories_count' => fn () => \Illuminate\Support\Facades\DB::table('accessories_checkout')
+                ->whereColumn('accessories_checkout.assigned_to', 'users.id')
+                ->where('accessories_checkout.assigned_type', self::class)
+                ->selectRaw('COUNT(*)'),
+            'consumables_count' => fn () => \Illuminate\Support\Facades\DB::table('consumables_users')
+                ->whereColumn('consumables_users.assigned_to', 'users.id')
+                ->selectRaw('COUNT(*)'),
+            'licenses_count' => fn () => \Illuminate\Support\Facades\DB::table('license_seats')
+                ->whereColumn('license_seats.assigned_to', 'users.id')
+                ->selectRaw('COUNT(*)'),
+            'manages_users_count' => fn () => \Illuminate\Support\Facades\DB::table('users as managed_users')
+                ->whereColumn('managed_users.manager_id', 'users.id')
+                ->whereNull('managed_users.deleted_at')
+                ->selectRaw('COUNT(*)'),
+            'manages_locations_count' => fn () => \Illuminate\Support\Facades\DB::table('locations')
+                ->whereColumn('locations.manager_id', 'users.id')
+                ->whereNull('locations.deleted_at')
+                ->selectRaw('COUNT(*)'),
+        ];
+
+        if (! array_key_exists($filterKey, $countBranches)) {
+            return null;
+        }
+
+        $bounds = $this->parseGtLtBounds($filterValue);
+        if ($bounds === null) {
+            return null;
+        }
+        [$gt, $lt] = $bounds;
+
+        $sub = $countBranches[$filterKey]();
+        $outerBoolean = $boolean === 'or' ? 'orWhere' : 'where';
+        $query->{$outerBoolean}(function ($nested) use ($sub, $gt, $lt) {
+            if ($gt !== null) {
+                $nested->where($sub, '>', $gt);
+            }
+            if ($lt !== null) {
+                $nested->where($sub, '<', $lt);
+            }
+        });
+
+        return $query;
+    }
 
     protected $searchableCounts = [
         'accessories_count',
@@ -271,6 +714,10 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         static::forceDeleted(function (User $user) {
             CheckoutRequest::where(['user_id' => $user->id])->forceDelete();
             $user->purgeAssociatedPassportTokens();
+            // Soft-delete leaves pivot rows so a restore preserves group
+            // memberships. Force-delete removes the row entirely, so the
+            // pivot rows would point at nothing.
+            $user->groups()->detach();
         });
 
         static::softDeleted(function (User $user) {
@@ -547,6 +994,30 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
     }
 
     /**
+     * True when the user carries an explicit "-1" on the given
+     * permission section at the user level. Group permissions do not
+     * express "deny", only "grant", so an explicit user-level "-1" is
+     * the only way an operator can shut off a specific action for an
+     * account. Callers that treat a deny as absolute (beating implicit
+     * grants that would otherwise return true via related permissions)
+     * use this to short-circuit before the normal has-access check.
+     */
+    public function isPermissionExplicitlyDenied(string $section): bool
+    {
+        if (! is_string($this->permissions) || $this->permissions === '') {
+            return false;
+        }
+
+        $permissions = json_decode($this->permissions, true);
+
+        if (! is_array($permissions)) {
+            return false;
+        }
+
+        return ($permissions[$section] ?? null) === '-1';
+    }
+
+    /**
      * Checks if the user is a SuperUser
      *
      * @author A. Gianotto <snipe@snipe.net>
@@ -664,6 +1135,33 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
             && ($this->deleted_at == '');
     }
 
+    public function calendarEventDefinitions(): array
+    {
+        return [
+            [
+                'field' => 'start_date',
+                'event_type' => 'user.start_date',
+                'all_day' => true,
+            ],
+            [
+                'field' => 'end_date',
+                'event_type' => 'user.end_date',
+                'all_day' => true,
+            ],
+        ];
+    }
+
+    /**
+     * SCIM library shim. This could maybe be moved into the user model itself,
+     * but since it hooks into arietimmerman's library, this was the easier path
+     * without pulling it into traits. Returns the primary key so a scim-client
+     * fetch of /Me matches the shape of a fetch of /Users/{id}
+     */
+    public function getUserId(): int
+    {
+        return (int) $this->id;
+    }
+
     /**
      * The association-blocker half of isDeletable(): true only when the
      * user has no assigned assets / accessories / licenses / consumables
@@ -697,7 +1195,7 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * the legacy_company_id mirror, which is kept in sync with the pivot but is
      * not authoritative and may be dropped in a future release.
      */
-    public function company()
+    public function company(): BelongsTo
     {
         return $this->belongsTo(Company::class, 'legacy_company_id');
     }
@@ -773,8 +1271,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
     /**
      * Sync company pivot membership and log the change if the set of companies changed.
      *
-     * When called after $user->save() in the same request, UserObserver::updating() will
-     * have already written an Actionlog row and stored its ID in $this->currentUpdateLogId.
+     * When called after $user->save() in the same request, Loggable::log_lifecycle_events() will
+     * have already written an Actionlog row and stored it in $this->currentActionLog.
      * In that case we merge the company change into that existing entry so that a single
      * edit session (field changes + company changes) produces one log row, not two.
      */
@@ -802,11 +1300,11 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
 
         $companyChange = ['companies' => ['old' => $oldIds, 'new' => $newIds]];
 
-        if ($this->currentUpdateLogId && ($existing = Actionlog::find($this->currentUpdateLogId))) {
-            $meta = json_decode($existing->log_meta ?? '{}', true) ?: [];
-            $existing->log_meta = json_encode(array_merge($meta, $companyChange));
-            $existing->save();
-            $this->currentUpdateLogId = null;
+        if ($this->currentActionLog !== null && $this->currentActionLog->action_type === 'update') {
+            $meta = json_decode($this->currentActionLog->log_meta ?? '{}', true) ?: [];
+            $this->currentActionLog->log_meta = json_encode(array_merge($meta, $companyChange));
+            $this->currentActionLog->save();
+            $this->currentActionLog = null;
 
             return;
         }
@@ -816,10 +1314,226 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         $logAction->item_id = $this->id;
         $logAction->target_type = static::class;
         $logAction->target_id = $this->id;
-        $logAction->created_at = date('Y-m-d H:i:s');
+        $logAction->created_at = now();
         $logAction->created_by = auth()->id();
         $logAction->log_meta = json_encode($companyChange);
         $logAction->logaction('update');
+    }
+
+    /**
+     * Sync group pivot membership and log the change if the set of groups changed.
+     *
+     * Same as syncCompaniesWithLogging(): if Loggable::log_lifecycle_events()
+     * already wrote an Actionlog for this edit session (via
+     * $this->currentActionLog), the group diff is merged into that
+     * existing row so a single edit produces one log entry, not two.
+     * Otherwise a standalone Actionlog is written.
+     */
+    public function syncGroupsWithLogging(array $groupIds): void
+    {
+        // Same defensive coercion as the company version: reduce any
+        // callable payload shape (API JSON, form input, bulk edit,
+        // future LDAP importer) to a flat, unique list of positive int
+        // ids before it hits ->sync(). Prevents "Array to string
+        // conversion" tripping on nested arrays and drops junk shapes
+        // (null, booleans, unparseable strings) silently.
+        $groupIds = array_values(array_unique(array_filter(
+            array_map('intval', array_filter($groupIds, 'is_scalar'))
+        )));
+
+        $oldSnapshot = $this->currentGroupSnapshot();
+        $this->groups()->sync($groupIds);
+        $newSnapshot = $this->currentGroupSnapshot();
+
+        $this->recordGroupsChange($oldSnapshot, $newSnapshot);
+    }
+
+    /**
+     * Log the attachment of a single group to this user. Called from
+     * paths that mutate the pivot without going through
+     * syncGroupsWithLogging() (SCIM SnipeMutableCollection::add(),
+     * LdapSync attaching the LDAP default group, future sync adapters
+     * that propagate group membership).
+     *
+     * The caller has already run ->attach() (or the equivalent). This
+     * method's job is to record the delta if it was a real add. When
+     * the group was already attached before the call, we no-op so
+     * repeat-attach patterns don't produce noise.
+     */
+    public function logGroupAttached(int $groupId): void
+    {
+        $newSnapshot = $this->currentGroupSnapshot();
+        if (! collect($newSnapshot)->contains('id', $groupId)) {
+            // The caller's ->attach() didn't produce a real add (e.g.
+            // duplicate insert silently ignored, race with another
+            // process, group id doesn't exist). Nothing to log.
+            return;
+        }
+
+        $oldSnapshot = array_values(array_filter(
+            $newSnapshot,
+            fn ($entry) => $entry['id'] !== $groupId,
+        ));
+
+        $this->recordGroupsChange($oldSnapshot, $newSnapshot);
+    }
+
+    /**
+     * Log the detachment of a single group. Companion to
+     * logGroupAttached(). Called from SCIM's
+     * SnipeMutableCollection::remove() and any other path that runs
+     * ->detach() on a single group without going through
+     * syncGroupsWithLogging().
+     */
+    public function logGroupDetached(int $groupId): void
+    {
+        $newSnapshot = $this->currentGroupSnapshot();
+        if (collect($newSnapshot)->contains('id', $groupId)) {
+            // Detach didn't remove the group (never was attached, or
+            // still present for some other reason). Nothing to log.
+            return;
+        }
+
+        // Look up the detached group's current name so the log records
+        // it verbatim, not the id alone. If the group row is somehow
+        // gone by the time we look (deleted in the same request),
+        // record the id with a placeholder rather than skipping the
+        // log entirely, so the pivot mutation is still visible.
+        $detached = Group::find($groupId);
+        $oldSnapshot = $newSnapshot;
+        $oldSnapshot[] = ['id' => $groupId, 'name' => $detached ? $detached->name : '#'.$groupId];
+        usort($oldSnapshot, fn ($a, $b) => $a['id'] <=> $b['id']);
+
+        $this->recordGroupsChange($oldSnapshot, $newSnapshot);
+    }
+
+    /**
+     * Current pivot state as an ordered list of {id, name} pairs.
+     * The name is snapshotted at log-write time so the history entry
+     * preserves what the group was called when the change happened,
+     * regardless of later renames or deletes.
+     *
+     * @return array<int, array{id: int, name: string}>
+     */
+    private function currentGroupSnapshot(): array
+    {
+        return $this->groups()
+            ->orderBy('permission_groups.id')
+            ->get(['permission_groups.id', 'permission_groups.name'])
+            ->map(fn ($group) => ['id' => (int) $group->id, 'name' => (string) $group->name])
+            ->all();
+    }
+
+    /**
+     * Write (or merge into) an Actionlog for a groups pivot change.
+     * Merges into $this->currentActionLog when Loggable already
+     * opened a log row for this edit session so field + group
+     * changes stay in one log entry. Otherwise writes a standalone
+     * 'update' Actionlog row.
+     *
+     * @param  array<int, array{id: int, name: string}>  $oldSnapshot
+     * @param  array<int, array{id: int, name: string}>  $newSnapshot
+     */
+    protected function recordGroupsChange(array $oldSnapshot, array $newSnapshot): void
+    {
+        if ($oldSnapshot === $newSnapshot) {
+            return;
+        }
+
+        $groupChange = ['groups' => ['old' => $oldSnapshot, 'new' => $newSnapshot]];
+
+        if ($this->currentActionLog !== null && $this->currentActionLog->action_type === 'update') {
+            $meta = json_decode($this->currentActionLog->log_meta ?? '{}', true) ?: [];
+            $this->currentActionLog->log_meta = json_encode(array_merge($meta, $groupChange));
+            $this->currentActionLog->save();
+            $this->currentActionLog = null;
+
+            return;
+        }
+
+        $logAction = new Actionlog;
+        $logAction->item_type = static::class;
+        $logAction->item_id = $this->id;
+        $logAction->target_type = static::class;
+        $logAction->target_id = $this->id;
+        $logAction->created_at = now();
+        $logAction->created_by = auth()->id();
+        $logAction->log_meta = json_encode($groupChange);
+        $logAction->logaction('update');
+    }
+
+    /**
+     * FMCS-safe wrapper around syncCompaniesWithLogging() for the user
+     * update path. Folds the target's memberships in companies the
+     * editor cannot see back into the submitted list before syncing,
+     * so a scoped editor's save can't silently detach the target from
+     * tenants outside the editing user's own membership.
+     *
+     * Superuser editors skip the merge because they can see every
+     * company, so their submission already represents full intent.
+     */
+    public function syncCompaniesPreservingInvisibleTo(?User $editor, array $submittedCompanyIds): void
+    {
+        $submitted = array_map('intval', $submittedCompanyIds);
+
+        // FMCS is off, so every user can see every company
+        // and there is no invisible-to-editor set to preserve. Superuser
+        // editors also skip because their submission already
+        // represents full intent across all tenants. A null editor
+        // means no scope context (CLI-run importer, seeder, artisan
+        // command), which behaves like a superuser edit: sync the
+        // submission verbatim because there is no scope to preserve
+        // against.
+        $fmcsOn = (bool) Setting::getSettings()->full_multiple_companies_support;
+        if (! $fmcsOn || $editor === null || $editor->isSuperUser()) {
+            $this->syncCompaniesWithLogging($submitted);
+
+            return;
+        }
+
+        // Read editor + target memberships directly from the pivot so
+        // Company's global CompanyableScope does not filter Companies
+        // down to what the acting user (the editor) can see before we
+        // compute the invisible-to-editor set. Going through
+        // $editor->companies() / $this->companies() under a scoped
+        // non-superuser editor would return only the editor's own
+        // companies from the Companies side of the join, which turns
+        // the whereNotIn below into an empty result and drops every
+        // preserved company. See GH #19569.
+        $editorDirect = DB::table('company_user')
+            ->where('user_id', $editor->id)
+            ->pluck('company_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        // The editor's reach must match what every gate upstream of this
+        // helper enforces (Company::getIdsForCurrentUser(), the
+        // SaveUserRequest floater gate, parent_within_scope): direct
+        // memberships PLUS their child companies. Using only the direct
+        // rows silently drops a permitted child-company submission after
+        // the gates have accepted it. Under null_company_is_floater that
+        // left the target with no company at all, promoting them to a
+        // system-wide floater and escaping tenant isolation. See
+        // GHSA-35hv-26vj-9445.
+        $editorChildren = empty($editorDirect) ? [] : DB::table('companies')
+            ->whereIn('parent_id', $editorDirect)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+        $editorVisible = array_values(array_unique(array_merge($editorDirect, $editorChildren)));
+
+        $submittedVisible = array_values(array_intersect($submitted, $editorVisible));
+
+        $invisiblePreserved = DB::table('company_user')
+            ->where('user_id', $this->id)
+            ->whereNotIn('company_id', $editorVisible)
+            ->pluck('company_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $this->syncCompaniesWithLogging(
+            array_values(array_unique(array_merge($submittedVisible, $invisiblePreserved))),
+        );
     }
 
     /**
@@ -835,8 +1549,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      *
      * Call this after any write to the company_user pivot so the mirror
      * stays consistent. Writes via the query builder so it doesn't trigger
-     * the User model's save events (which would recurse through
-     * UserObserver::updating and produce a spurious change log entry).
+     * the User model's save events and produce a spurious entry through
+     * Loggable::log_lifecycle_events().
      */
     public function syncLegacyCompanyIdMirror(): void
     {
@@ -1014,7 +1728,7 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * and from responsibleParty() (whoever is responsible for completion).
      * Used by the user detail view's Maintenances tab and badge count.
      */
-    public function assignedMaintenances()
+    public function assignedMaintenances(): MorphMany
     {
         return $this->morphMany(Maintenance::class, 'checked_out_to')->withTrashed();
     }
@@ -1025,10 +1739,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * @author A. Gianotto <snipe@snipe.net>
      *
      * @since  [v2.0]
-     *
-     * @return Relation
      */
-    public function accessories()
+    public function accessories(): BelongsToMany
     {
         return $this->belongsToMany(Accessory::class, 'accessories_checkout', 'assigned_to', 'accessory_id')
             ->where('assigned_type', '=', 'App\Models\User')
@@ -1041,10 +1753,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * @author A. Gianotto <snipe@snipe.net>
      *
      * @since  [v3.0]
-     *
-     * @return Relation
      */
-    public function consumables()
+    public function consumables(): BelongsToMany
     {
         return $this->belongsToMany(Consumable::class, 'consumables_users', 'assigned_to', 'consumable_id')->withPivot('id', 'created_at', 'note')->withTrashed();
     }
@@ -1055,10 +1765,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * @author A. Gianotto <snipe@snipe.net>
      *
      * @since  [v1.0]
-     *
-     * @return Relation
      */
-    public function licenses()
+    public function licenses(): BelongsToMany
     {
         return $this->belongsToMany(License::class, 'license_seats', 'assigned_to', 'license_id')->withPivot('id', 'created_at', 'updated_at');
     }
@@ -1088,19 +1796,13 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * @author J. Vinsmoke
      *
      * @since  [v6.1]
-     *
-     * @return Relation
      */
-    public function allAssignedCount()
+    public function allAssignedCount(): int
     {
-        $assetsCount = $this->assets()->count();
-        $licensesCount = $this->licenses()->count();
-        $accessoriesCount = $this->accessories()->count();
-        $consumablesCount = $this->consumables()->count();
-
-        $totalCount = $assetsCount + $licensesCount + $accessoriesCount + $consumablesCount;
-
-        return (int) $totalCount;
+        return (int) ($this->assets_count ?? $this->assets()->count())
+            + (int) ($this->licenses_count ?? $this->licenses()->count())
+            + (int) ($this->accessories_count ?? $this->accessories()->count())
+            + (int) ($this->consumables_count ?? $this->consumables()->count());
     }
 
     /**
@@ -1197,10 +1899,8 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
      * @author A. Gianotto <snipe@snipe.net>
      *
      * @since  [v1.0]
-     *
-     * @return Relation
      */
-    public function groups()
+    public function groups(): BelongsToMany
     {
         return $this->belongsToMany(Group::class, 'users_groups');
     }
@@ -1313,40 +2013,6 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
     }
 
     /**
-     * Query builder scope to return NOT-deleted users
-     *
-     * @author A. Gianotto <snipe@snipe.net>
-     *
-     * @since  [v2.0]
-     *
-     * @param  string  $query
-     * @return \Illuminate\Database\Query\Builder
-     */
-    public function scopeGetNotDeleted($query)
-    {
-        return $query->whereNull('deleted_at');
-    }
-
-    /**
-     * Query builder scope to return users by email or username
-     *
-     * @author A. Gianotto <snipe@snipe.net>
-     *
-     * @since  [v2.0]
-     *
-     * @param  string  $query
-     * @param  string  $user_username
-     * @param  string  $user_email
-     * @return \Illuminate\Database\Query\Builder
-     */
-    public function scopeMatchEmailOrUsername($query, $user_username, $user_email)
-    {
-        return $query->where('email', '=', $user_email)
-            ->orWhere('username', '=', $user_username)
-            ->orWhere('username', '=', $user_email);
-    }
-
-    /**
      * Generate email from full name
      *
      * @author A. Gianotto <snipe@snipe.net>
@@ -1396,7 +2062,13 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
             $username = $users_name;
         } else {
 
-            [$first_name, $last_name] = explode(' ', $users_name, 2);
+            // Respect name_display_format when splitting a joined full
+            // name into first and last.
+            if (Setting::getSettings()?->name_display_format === 'last_first') {
+                [$last_name, $first_name] = explode(' ', $users_name, 2);
+            } else {
+                [$first_name, $last_name] = explode(' ', $users_name, 2);
+            }
 
             // Assume filastname by default
             $username = str_slug(substr($first_name, 0, 1).$last_name);
@@ -1545,180 +2217,31 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
     }
 
     /**
-     * Query builder scope to search user by name with spaces in it.
-     * We don't use the advancedTextSearch() scope because that searches
-     * all of the relations as well, which is more than what we need.
+     * Run additional, advanced searches. Overrides advancedTextSearch
+     * on the Searchable trait to also search user name with spaces in
+     * it via orWhereMultipleColumns.
      *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  array  $terms  The search terms
-     * @return \Illuminate\Database\Query\Builder
-     */
-    public function scopeSimpleNameSearch($query, $search)
-    {
-        return $query->where('first_name', 'LIKE', '%'.$search.'%')
-            ->orWhere('last_name', 'LIKE', '%'.$search.'%')
-            ->orWhere('display_name', 'LIKE', '%'.$search.'%')
-            ->orWhereMultipleColumns(
-                [
-                    'users.first_name',
-                    'users.last_name',
-                ], $search
-            );
-    }
-
-    /**
-     * Run additional, advanced searches.
+     * Both column orders are tried so a user named "John Doe" matches
+     * both "John Doe" and "Doe John" regardless of the install's
+     * name_display_format. Issue #19626.
      *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  array  $terms  The search terms
-     * @return Builder
+     * @param  array<int, string>  $terms  The search terms
      */
-    public function advancedTextSearch(Builder $query, array $terms)
+    public function advancedTextSearch(Builder $outer, Builder $nested, array $terms): void
     {
         foreach ($terms as $term) {
-            $query->orWhereMultipleColumns(
+            $nested->orWhereMultipleColumns(
                 [
                     'users.first_name',
                     'users.last_name',
                 ], $term
+            )->orWhereMultipleColumns(
+                [
+                    'users.last_name',
+                    'users.first_name',
+                ], $term
             );
         }
-
-        return $query;
-    }
-
-    /**
-     * Query builder scope to return users by group
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  int  $id
-     * @return \Illuminate\Database\Query\Builder
-     */
-    public function scopeByGroup($query, $id)
-    {
-        return $query->whereHas(
-            'groups', function ($query) use ($id) {
-                $query->where('permission_groups.id', '=', $id);
-            }
-        );
-    }
-
-    /**
-     * Return only admins and superusers
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     */
-    public function scopeOnlySuperAdmins($query)
-    {
-
-        return $query->where('users.permissions', 'LIKE', '%"superuser":"1"%')
-            ->orWhere('users.permissions', 'LIKE', '%"superuser":1%')
-            ->orWhereHas(
-                'groups', function ($query) {
-                    $query->where('permission_groups.permissions', 'LIKE', '%"superuser":"1"%')
-                        ->orWhere('permission_groups.permissions', 'LIKE', '%"superuser":1%');
-                }
-            );
-
-    }
-
-    /**
-     * Return only admins and superusers
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     */
-    public function scopeOnlyAdminsAndSuperAdmins($query)
-    {
-
-        return $query->where('users.permissions', 'LIKE', '%"superuser":"1"%')
-            ->orWhere('users.permissions', 'LIKE', '%"superuser":1%')
-            ->orWhere('users.permissions', 'LIKE', '%"admin":1%')
-            ->orWhere('users.permissions', 'LIKE', '%"admin":"1"%')
-            ->orWhereHas(
-                'groups', function ($query) {
-                    $query->where('permission_groups.permissions', 'LIKE', '%"superuser":"1"%')
-                        ->orWhere('permission_groups.permissions', 'LIKE', '%"superuser":1%')
-                        ->orWhere('permission_groups.permissions', 'LIKE', '%"admin":1%')
-                        ->orWhere('permission_groups.permissions', 'LIKE', '%"admin":"1"%');
-                }
-            );
-
-    }
-
-    /**
-     * Query builder scope to order on manager
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  string  $order  Order
-     * @return \Illuminate\Database\Query\Builder Modified query builder
-     */
-    public function scopeOrderManager($query, $order)
-    {
-        // Left join here, or it will only return results with parents
-        return $query->leftJoin('users as users_manager', 'users.manager_id', '=', 'users_manager.id')->orderBy('users_manager.first_name', $order)->orderBy('users_manager.last_name', $order);
-    }
-
-    /**
-     * Query builder scope to order on company
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  string  $order  Order
-     * @return \Illuminate\Database\Query\Builder Modified query builder
-     */
-    public function scopeOrderLocation($query, $order)
-    {
-        return $query->leftJoin('locations as locations_users', 'users.location_id', '=', 'locations_users.id')->orderBy('locations_users.name', $order);
-    }
-
-    /**
-     * Query builder scope to order on department
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  string  $order  Order
-     * @return \Illuminate\Database\Query\Builder Modified query builder
-     */
-    public function scopeOrderDepartment($query, $order)
-    {
-        return $query->leftJoin('departments as departments_users', 'users.department_id', '=', 'departments_users.id')->orderBy('departments_users.name', $order);
-    }
-
-    /**
-     * Query builder scope to order on admin user
-     *
-     * @param  \Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  string  $order  Order
-     * @return \Illuminate\Database\Query\Builder Modified query builder
-     */
-    public function scopeOrderByCreatedBy($query, $order)
-    {
-        // Left join here, or it will only return results with parents
-        return $query->leftJoin('users as admin_user', 'users.created_by', '=', 'admin_user.id')
-            ->orderBy('admin_user.first_name', $order)
-            ->orderBy('admin_user.last_name', $order);
-    }
-
-    /**
-     * Query builder scope to order on company
-     *
-     * @param  Illuminate\Database\Query\Builder  $query  Query builder instance
-     * @param  text  $order  Order
-     * @return Illuminate\Database\Query\Builder Modified query builder
-     */
-    public function scopeOrderCompany($query, $order)
-    {
-        // The MIN(...) aggregate has to go through DB::raw, which bypasses
-        // Laravel's grammar — so the `companies` table reference inside the
-        // raw string won't get DB_PREFIX applied automatically. Same pattern
-        // as Api\AssetsController::index's natural-sort branch.
-        $prefix = DB::getTablePrefix();
-        $sub = DB::table('company_user')
-            ->join('companies', 'companies.id', '=', 'company_user.company_id')
-            ->select('company_user.user_id', DB::raw('MIN('.$prefix.'companies.name) as min_company_name'))
-            ->groupBy('company_user.user_id');
-
-        return $query
-            ->leftJoinSub($sub, 'companies_sort', 'companies_sort.user_id', '=', 'users.id')
-            ->orderBy('companies_sort.min_company_name', $order);
     }
 
     /**
@@ -1733,149 +2256,84 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
         return $this->locale ?? Setting::getSettings()->locale ?? config('app.locale');
     }
 
+    protected bool $userTotalCostComputed = false;
+
     public function getUserTotalCost()
     {
-        $asset_cost = 0;
-        $license_cost = 0;
-        $accessory_cost = 0;
-        $consumable_cost = 0;
-        $maintenance_cost = 0;
-
-        foreach ($this->assets as $asset) {
-            $asset_cost += (float) $asset->purchase_cost;
+        if ($this->userTotalCostComputed) {
+            return $this;
         }
-        $this->asset_cost = $asset_cost;
 
-        foreach ($this->licenses as $license) {
-            $license_cost += (float) $license->purchase_cost;
-        }
-        $this->license_cost = $license_cost;
+        $this->asset_cost = (float) $this->assets()->sum('purchase_cost');
+        $this->license_cost = (float) $this->licenses()->sum('purchase_cost');
+        $this->maintenance_cost = (float) $this->assignedMaintenances()->sum('cost');
 
-        // Accessory / consumable unit cost tracks the info-panel's "last
-        // unit cost" so this tally matches the per-item rows in the tab
-        // tables. lastOrderDefaults() already merges last-Order price
-        // with the parent's `default_purchase_cost` template value when
-        // an item has no order history, so nothing to fall back to here.
-        foreach ($this->accessories as $accessory) {
-            $accessory_cost += (float) ($accessory->lastOrderDefaults()['unit_cost'] ?? 0);
-        }
-        $this->accessory_cost = $accessory_cost;
+        $this->accessory_cost = $this->sumPivotUnitCosts(
+            pivotTable: 'accessories_checkout',
+            pivotFk: 'accessory_id',
+            modelClass: \App\Models\Accessory::class,
+            extraWhere: ['assigned_type' => \App\Models\User::class],
+        );
+        $this->consumable_cost = $this->sumPivotUnitCosts(
+            pivotTable: 'consumables_users',
+            pivotFk: 'consumable_id',
+            modelClass: \App\Models\Consumable::class,
+        );
 
-        foreach ($this->consumables as $consumable) {
-            $consumable_cost += (float) ($consumable->lastOrderDefaults()['unit_cost'] ?? 0);
-        }
-        $this->consumable_cost = $consumable_cost;
+        $this->total_user_cost = $this->asset_cost + $this->accessory_cost + $this->consumable_cost + $this->license_cost + $this->maintenance_cost;
 
-        // Maintenances tied to this user as the polymorphic checked_out_to
-        // target. Summed across open + completed records because the
-        // user "caused" both.
-        foreach ($this->assignedMaintenances as $maintenance) {
-            $maintenance_cost += (float) $maintenance->cost;
-        }
-        $this->maintenance_cost = $maintenance_cost;
-
-        $this->total_user_cost = $asset_cost + $accessory_cost + $consumable_cost + $license_cost + $maintenance_cost;
+        $this->userTotalCostComputed = true;
 
         return $this;
     }
 
-    public function scopeUserLocation($query, $location, $search)
-    {
+    /**
+     * Sum (pivot_row_count * last_unit_cost) across every distinct
+     * item this user has any pivot rows for.
+     *
+     * $modelClass must use the HasOrders trait.
+     *
+     * @param  array<string, mixed>  $extraWhere  additional pivot-side filters (e.g. polymorphic assigned_type)
+     */
+    private function sumPivotUnitCosts(
+        string $pivotTable,
+        string $pivotFk,
+        string $modelClass,
+        array $extraWhere = [],
+    ): float {
+        $countsByItem = \Illuminate\Support\Facades\DB::table($pivotTable)
+            ->where('assigned_to', $this->id);
+        foreach ($extraWhere as $column => $value) {
+            $countsByItem->where($column, $value);
+        }
+        $countsByItem = $countsByItem
+            ->groupBy($pivotFk)
+            ->select($pivotFk)
+            ->selectRaw('COUNT(*) as pivot_count')
+            ->pluck('pivot_count', $pivotFk)
+            ->all();
 
-        return $query->where('location_id', '=', $location)
-            ->where('users.first_name', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.email', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.last_name', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.permissions', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.country', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.phone', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.jobtitle', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.employee_num', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.username', 'LIKE', '%'.$search.'%')
-            ->orWhere('users.display_name', 'LIKE', '%'.$search.'%')
-            ->orWhereRaw('CONCAT(users.first_name," ",users.last_name) LIKE ?', [$search.'%']);
+        if ($countsByItem === []) {
+            return 0.0;
+        }
 
+        $items = $modelClass::query()
+            ->whereIn('id', array_keys($countsByItem))
+            ->get(['id', 'default_purchase_cost']);
+
+        $unitCosts = $modelClass::lastUnitCostsFor($items);
+
+        $total = 0.0;
+        foreach ($countsByItem as $itemId => $count) {
+            $total += (float) ($unitCosts[$itemId] ?? 0) * (int) $count;
+        }
+
+        return $total;
     }
 
-    public function scopeWithInventoryRelations(
-        $query,
-        int $id,
-        bool $withAssets = true,
-        bool $withLicenses = true,
-        bool $withAccessories = true,
-        bool $withConsumables = true,
-        bool $withComponents = true,
-    ) {
-        $with = [];
-
-        if ($withAssets) {
-            $with = array_merge($with, [
-                'assets.log' => fn ($query) => $query->withTrashed()
-                    ->where('target_type', User::class)
-                    ->where('target_id', $id)
-                    ->where('action_type', 'accepted'),
-                'assets.defaultLoc',
-                'assets.location',
-                'assets.model.category',
-                'assets.assignedAssets.log' => fn ($query) => $query->withTrashed()
-                    ->where('target_type', User::class)
-                    ->where('target_id', $id)
-                    ->where('action_type', 'accepted'),
-                'assets.assignedAssets.assignedTo',
-                'assets.assignedAssets.defaultLoc',
-                'assets.assignedAssets.location',
-                'assets.assignedAssets.model.category',
-            ]);
-
-            if ($withComponents) {
-                $with[] = 'assets.components.category';
-            }
-
-            if ($withLicenses) {
-                $with = array_merge($with, [
-                    'assets.licenses',
-                    'assets.licenses.category',
-                ]);
-            }
-
-            if ($withAccessories) {
-                $with = array_merge($with, [
-                    'assets.assignedAccessories',
-                    'assets.assignedAccessories.accessory.category',
-                ]);
-            }
-        }
-
-        if ($withLicenses) {
-            $with = array_merge($with, [
-                'directLicenses.category',
-                'licenses.category',
-            ]);
-        }
-
-        if ($withAccessories) {
-            $with = array_merge($with, [
-                'accessories.log' => fn ($query) => $query->withTrashed()
-                    ->where('target_type', User::class)
-                    ->where('target_id', $id)
-                    ->where('action_type', 'accepted'),
-                'accessories.category',
-                'accessories.manufacturer',
-            ]);
-        }
-
-        if ($withConsumables) {
-            $with = array_merge($with, [
-                'consumables.log' => fn ($query) => $query->withTrashed()
-                    ->where('target_type', User::class)
-                    ->where('target_id', $id)
-                    ->where('action_type', 'accepted'),
-                'consumables.category',
-                'consumables.manufacturer',
-            ]);
-        }
-
-        return $query->where('id', $id)->with($with)->withTrashed();
+    public function newEloquentBuilder($query): UserQueryBuilder
+    {
+        return new UserQueryBuilder($query);
     }
 
     /**
@@ -1932,13 +2390,21 @@ class User extends SnipeModel implements AuthenticatableContract, AuthorizableCo
             return false;
         }
 
-        // Eager load manager relationship to potentially reduce queries in the loop
+        // User::$rules prevents new cycles via non_circular on manager_id,
+        // but legacy rows or two-pass CSV imports can still exist in the DB.
+        // The depth cap of 50 matches the default in the non_circular validator.
+        $visited = [$userToCheck->id => true];
         $manager = $userToCheck->load('manager')->manager;
-        while ($manager) {
+        $hops = 0;
+
+        while ($manager && $hops++ < 50) {
             if ($manager->id === $this->id) {
                 return true;
             }
-            // Move up the hierarchy (load relationship if not already loaded)
+            if (isset($visited[$manager->id])) {
+                return false;
+            }
+            $visited[$manager->id] = true;
             $manager = $manager->load('manager')->manager;
         }
 

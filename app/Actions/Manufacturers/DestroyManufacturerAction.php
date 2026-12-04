@@ -7,9 +7,8 @@ use App\Exceptions\ItemStillHasAssets;
 use App\Exceptions\ItemStillHasComponents;
 use App\Exceptions\ItemStillHasConsumables;
 use App\Exceptions\ItemStillHasLicenses;
+use App\Models\CompanyableScope;
 use App\Models\Manufacturer;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Storage;
 
 class DestroyManufacturerAction
 {
@@ -22,12 +21,16 @@ class DestroyManufacturerAction
      */
     public static function run(Manufacturer $manufacturer): bool
     {
+        // Manufacturers are global lookup records, so reference counts must
+        // span every company under FMCS rather than only the caller's tenant.
+        $withoutCompanyScope = static fn ($query) => $query->withoutGlobalScope(CompanyableScope::class);
+
         $manufacturer->loadCount([
-            'assets as assets_count',
-            'accessories as accessories_count',
-            'consumables as consumables_count',
-            'components as components_count',
-            'licenses as licenses_count',
+            'assets as assets_count' => $withoutCompanyScope,
+            'accessories as accessories_count' => $withoutCompanyScope,
+            'consumables as consumables_count' => $withoutCompanyScope,
+            'components as components_count' => $withoutCompanyScope,
+            'licenses as licenses_count' => $withoutCompanyScope,
         ]);
 
         if ($manufacturer->assets_count > 0) {
@@ -46,16 +49,9 @@ class DestroyManufacturerAction
             throw new ItemStillHasLicenses($manufacturer);
         }
 
-        if ($manufacturer->image) {
-            try {
-                Storage::disk('public')->delete('manufacturers/'.$manufacturer->image);
-            } catch (\Exception $e) {
-                Log::info($e);
-            }
-        }
-
+        // Image file cleanup lives on the model's forceDeleted hook so
+        // soft-delete + restore preserves the image reference.
         $manufacturer->delete();
-        // dd($manufacturer);
 
         return true;
     }

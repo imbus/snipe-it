@@ -45,8 +45,8 @@ class AssetImporter extends ItemImporter
         // $this->item exclusively via setItemFromCsvIfPresent so absent
         // columns never enter the update payload (preserving DB values)
         // and present-but-empty columns land as null (clearing DB values).
-        // See sanitizeItemForStoring override below for the matching
-        // pass-through sanitize.
+        // The base sanitize's reject-empty pass is disabled by
+        // $rejectEmptyOnUpdate on ItemImporter.
         $this->item = [];
 
         // Shared lookup fields. Present-and-empty clears the FK; absent
@@ -61,6 +61,7 @@ class AssetImporter extends ItemImporter
             ['category_id', 'category', fn ($v) => $this->createOrFetchCategory($v)],
             ['company_id', 'company', fn ($v) => $this->createOrFetchCompany($v)],
             ['location_id', 'location', fn ($v) => $this->createOrFetchLocation($v)],
+            ['rtd_location_id', 'default_location', fn ($v) => $this->createOrFetchLocation($v)],
             ['manufacturer_id', 'manufacturer', fn ($v) => $this->createOrFetchManufacturer($v)],
             ['status_id', 'status', fn ($v) => $this->createOrFetchStatusLabel($v)],
             ['supplier_id', 'supplier', fn ($v) => $this->createOrFetchSupplier($v)],
@@ -165,8 +166,8 @@ class AssetImporter extends ItemImporter
 
                 if (! is_null($customFieldValue)) {
                     if ($customField->field_encrypted == 1) {
-                        $this->item['custom_fields'][$customField->db_column_name()] = Crypt::encrypt($customFieldValue);
-                        $this->log('Custom Field '.$customField->name.': '.Crypt::encrypt($customFieldValue));
+                        $this->item['custom_fields'][$customField->db_column_name()] = $customFieldValue;
+                        $this->log('Custom Field '.$customField->name.': [encrypted]');
                     } else {
                         $this->item['custom_fields'][$customField->db_column_name()] = $customFieldValue;
                         $this->log('Custom Field '.$customField->name.': '.$customFieldValue);
@@ -179,19 +180,6 @@ class AssetImporter extends ItemImporter
         }
 
         $this->createAssetIfNotExists($row);
-    }
-
-    /**
-     * Override the base sanitize to skip the reject-empty pass. AssetImporter
-     * populates $this->item exclusively from CSV columns that were present in
-     * the row, so an empty value here is an explicit intent to clear the DB
-     * field on update. See handle() above for the matching item-population.
-     *
-     * @SuppressWarnings(PHPMD.UnusedFormalParameter)
-     */
-    protected function sanitizeItemForStoring($model, $updating = false)
-    {
-        return collect($this->item)->only($model->getFillable())->toArray();
     }
 
     /**
@@ -267,12 +255,29 @@ class AssetImporter extends ItemImporter
             $target = $this->item['checkout_target'];
         }
 
+        // Log a warning when the operator populated a checkout column for
+        // this row but no target could be resolved. Prior behavior silently
+        // no-op'd the checkout side of the import in this case, so the
+        // row's other fields updated but no checkout event fired and
+        // nothing surfaced to the operator. Common triggers: the named
+        // location doesn't exist yet AND autocreate failed, or the older
+        // two-column shape where checkout_class was required and not
+        // mapped. See the determineCheckout comment.
+        $checkoutColumnPopulated = $this->findCsvMatch($row, 'checkout_location')
+            || $this->findCsvMatch($row, 'checkout_asset')
+            || $this->findCsvMatch($row, 'checkout_user')
+            || $this->findCsvMatch($row, 'checkout_class')
+            || $this->findCsvMatch($row, 'email')
+            || $this->findCsvMatch($row, 'username');
+        if ($checkoutColumnPopulated && empty($target)) {
+            $this->log('WARNING: A checkout column was populated for asset tag "'.$asset_tag.'" but no checkout target could be resolved from the row. The asset will be updated but no checkout event will fire.');
+        }
+
         $item = $this->sanitizeItemForStoring($asset, $editingAsset);
 
-        // The location id fetched by the csv reader is actually the rtd_location_id.
-        // This will also set location_id, but then that will be overridden by the
-        // checkout method if necessary below.
-        if (isset($this->item['location_id'])) {
+        if (isset($this->item['rtd_location_id'])) {
+            $item['rtd_location_id'] = $this->item['rtd_location_id'];
+        } elseif (isset($this->item['location_id'])) {
             $item['rtd_location_id'] = $this->item['location_id'];
         }
 
@@ -298,7 +303,14 @@ class AssetImporter extends ItemImporter
         // Apply custom fields to asset attributes if they exist
         $customFieldsToSave = [];
         if (array_key_exists('custom_fields', $this->item)) {
+            $casts = $asset->getCasts();
+            $encryptedCustomFields = collect($this->customFields)->where('field_encrypted', 1)->keyBy('db_column');
+
             foreach ($this->item['custom_fields'] as $custom_field => $val) {
+                if (isset($encryptedCustomFields[$custom_field]) && ! isset($casts[$custom_field]) && $val !== null && $val !== '') {
+                    $val = Crypt::encrypt($val);
+                }
+
                 $asset->{$custom_field} = $val;
                 $customFieldsToSave[$custom_field] = $val;
             }
@@ -364,6 +376,8 @@ class AssetImporter extends ItemImporter
                         }
 
                         $asset->checkOut($target, $this->created_by, $checkout_date, null, 'Checkout from CSV Importer', $asset->name);
+
+                        $this->maybeSendWelcomeEmail($target);
                     }
                 }
             }

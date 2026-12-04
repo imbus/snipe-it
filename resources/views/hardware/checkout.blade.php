@@ -75,17 +75,36 @@
                         data-had-old-input="{{ ((bool) old('requestable', false)) || session()->has('_old_input.requestable') ? '1' : '0' }}"
                     />
 
-                    @include ('partials.forms.checkout-selector', ['user_select' => 'true', 'asset_select' => 'true', 'location_select' => 'true'])
+                    <x-checkout.target-selector :item="$asset" />
                     <x-input.user-select
                         :label="trans('general.user')"
                         name="assigned_user"
-                        :selected="old('assigned_user')"
+                        :selected="old('assigned_user', $checkoutRequest?->user_id)"
                         :companyId="$asset->company_id"
                         :style="(session('checkout_to_type') ?: 'user') == 'user' ? null : 'display: none;'"
                     />
                     <!-- unselect keeps the asset being checked out from being pre-selected in this picker -->
                     @include ('partials.forms.edit.asset-select', ['translated_name' => trans('general.select_asset'), 'fieldname' => 'assigned_asset', 'company_id' => $asset->company_id, 'unselect' => 'true', 'exclude_id' => $asset->id, 'style' => session('checkout_to_type') == 'asset' ? '' : 'display: none;'])
                     @include ('partials.forms.edit.location-select', ['translated_name' => trans('general.location'), 'fieldname' => 'assigned_location', 'company_id' => $asset->company_id, 'style' => session('checkout_to_type') == 'location' ? '' : 'display: none;'])
+
+                        {{-- Hide location select if the target is already a location --}}
+                        <div id="location_id_row"
+                             @if(session('checkout_to_type') == 'location') style="display: none;" @endif>
+                            <x-input.location-select
+                                :label="trans('general.location')"
+                                name="location_id"
+                                :selected="old('location_id', $asset->location_id)"
+                                :company-id="$asset->company_id"
+                                :helpText="trans('general.location_edit_help')"
+                            />
+                        </div>
+
+                        <x-input.location-select
+                            :label="trans('admin/hardware/form.default_location')"
+                            name="rtd_location_id"
+                            :selected="old('rtd_location_id', $asset->rtd_location_id)"
+                            :company-id="$asset->company_id"
+                        />
 
                     <x-form.row
                         :label="trans('admin/hardware/form.checkout_date')"
@@ -102,6 +121,7 @@
                         type="datetimepicker"
                         :item="$item"
                         :default_now="false"
+                        :default="old('expected_checkin', ($checkoutRequest?->end_date ? $checkoutRequest->end_date->toDateString() : ($item->expected_checkin ?? null)))"
                         input_div_class="col-md-4"
                     />
 
@@ -116,60 +136,12 @@
 
                     <!-- Custom fields -->
                     @include('models/custom_fields_form', [
-                        'model' => $asset->model,
+                        'fieldset' => $asset->custom_fieldset,
+                        'defaultValues' => \App\Models\CustomFieldDefault::valuesFor($asset),
                         'show_custom_fields_type' => 'checkout',
                     ])
 
-                    @if ($asset->requireAcceptance() || (string) $snipeSettings->require_accept_signature === '1' || $asset->getEula() || ($snipeSettings->webhook_endpoint != ''))
-                        <div class="form-group notification-callout" style="display:none;">
-                            <div class="col-md-8 col-md-offset-3">
-                                <x-callout type="info" role="status">
-
-                                    @if ($asset->requireAcceptance())
-                                        <x-icon type="email" class="fa-fw"/>
-                                        {{ trans('admin/categories/general.required_acceptance') }}
-                                        <br>
-                                    @endif
-
-                                    @if ((string) $snipeSettings->require_accept_signature === '1')
-                                            <x-icon type="signature" class="fa-fw"/>
-                                        {{ trans('admin/categories/general.required_signature') }}
-                                        <br>
-                                    @endif
-
-                                    @if ($asset->getEula())
-                                        <x-icon type="email" class="fa-fw"/>
-                                        {{ trans('admin/categories/general.required_eula') }}
-                                        <br>
-                                    @endif
-
-                                    @if (($asset->model?->category) && ($asset->model->category->checkin_email))
-                                        <x-icon type="email" class="fa-fw"/>
-                                        {{ trans('admin/categories/general.checkin_email_notification') }}
-                                        <br>
-                                    @endif
-
-                                    @if ($snipeSettings->webhook_endpoint != '')
-                                        <i class="fab fa-slack fa-fw" aria-hidden="true"></i>
-                                        {{ trans('general.webhook_msg_note') }}
-                                    @endif
-                                </x-callout>
-                            </div>
-
-                            <!-- Sign in place checkbox -->
-                            @if ($asset->requireAcceptance() || (string) $snipeSettings->require_accept_signature === '1')
-                                <div id="sign_in_place_div" class="col-md-7 col-md-offset-3">
-                                    <label class="form-control">
-                                        <input type="checkbox" value="1" name="sign_in_place" @checked(old('sign_in_place', session('sign_in_place', false))) aria-label="sign_in_place">
-                                        {{ trans('general.sign_in_place') }}
-                                    </label>
-                                    <p class="help-block">
-                                        {{ trans('general.sign_in_place_help') }}
-                                    </p>
-                                </div>
-                            @endif
-                        </div>
-                    @endif
+                    <x-checkout.checkout-notification-callout :item="$asset" :category="$asset->model?->category" />
 
                     <x-slot:customfooter>
                         <x-redirect_submit_options
@@ -191,6 +163,8 @@
         </x-page-column>
 
         <x-page-column class="col-md-5">
+            <x-checkout-request-context :request="$checkoutRequest ?? null" :requestable="$asset" />
+
             <livewire:checkout-target-panel type="assets" />
         </x-page-column>
 

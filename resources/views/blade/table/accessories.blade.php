@@ -1,10 +1,11 @@
 @props([
     'route' => route('api.accessories.index'),
     'name' => 'default',
-    'presenter' => \App\Presenters\AccessoryPresenter::dataTableLayout(),
+    'presenter' => \App\Presenters\AccessoryPresenter::dataTableLayout(['deleted_at']),
     'fixed_right_number' => 2,
     'fixed_number' => 2,
     'table_header' => trans('general.accessories'),
+    'export_name' => null,
 ])
 
 @aware(['name'])
@@ -28,7 +29,7 @@
         show_advanced_search="true"
         buttons="accessoryButtons"
         api_url="{{ $route }}"
-        export_filename="export-{{ str_slug($name) }}-accessories-{{ date('Y-m-d') }}"
+        export_filename="export-{{ $export_name ? str_slug($export_name).'-' : '' }}accessories-{{ date('Y-m-d') }}"
     />
 
 @endcan

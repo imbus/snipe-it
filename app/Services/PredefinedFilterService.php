@@ -7,7 +7,6 @@ use DB;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Throwable;
 
@@ -20,35 +19,48 @@ class PredefinedFilterService
         $this->predefinedFilterPermissionService = $predefinedFilterPermissionService;
     }
 
-    public function getAllViewableFilters(): Collection
+    public function getAllViewableFilters(Request $request): array
     {
         $user = Auth::user();
 
-        return PredefinedFilter::with('permissionGroups')
-            ->orderBy('name')
+        $viewableIds = PredefinedFilter::with('permissionGroups')
             ->get(['id', 'name', 'created_by', 'is_public'])
             ->filter(function ($filter) use ($user) {
-                if ($filter->created_by == $user->id) {
-                    return true;
-                }
+                return $filter->userHasPermission($user, 'view');
+            })
+            ->pluck('id');
 
-                if ($filter->is_public && $filter->userHasPermission($user, 'view')) {
-                    return true;
-                }
+        $query = PredefinedFilter::with(['permissionGroups', 'createdBy'])
+            ->whereIn('id', $viewableIds);
 
-                return false;
-            })->values();
+        if ($request->filled('search')) {
+            $query->where('name', 'LIKE', '%'.$request->input('search').'%');
+        }
+
+        $total = $query->count();
+        $sort = $request->input('sort') === 'name' ? 'name' : 'name';
+        $order = strtolower((string) $request->input('order')) === 'desc' ? 'desc' : 'asc';
+        $limit = app('api_limit_value');
+        $offset = app('api_offset_value');
+
+        $filters = $query
+            ->orderBy($sort, $order)
+            ->skip($offset)
+            ->take($limit)
+            ->get();
+
+        return ['filters' => $filters, 'total' => $total];
     }
 
-    //TODO different Naming because it does more than only get a filter by ID
-    //TODO discuss because there is the built-in with() ['predefinedFilter::with('permissionGroups')->find(id)']
+    // TODO different Naming because it does more than only get a filter by ID
+    // TODO discuss because there is the built-in with() ['predefinedFilter::with('permissionGroups')->find(id)']
     public function getFilterById(int $id, bool $includePredefinedFilterGroups = true)
     {
         $predefinedFilter = PredefinedFilter::find($id);
 
         if ($includePredefinedFilterGroups && $predefinedFilter) {
             $permissions = $this->predefinedFilterPermissionService->getPermissionsByPredefinedFilterId($id);
-            $predefinedFilter['permissions'] = $permissions;
+            $predefinedFilter->setRelation('permissions', $permissions);
         }
 
         return $predefinedFilter;
@@ -147,7 +159,7 @@ class PredefinedFilterService
             ->whereIn('id', $viewableFilters);
 
         if ($request->filled('search')) {
-            $query->where('name', 'LIKE', '%' . $request->get('search') . '%');
+            $query->where('name', 'LIKE', '%'.$request->get('search').'%');
         }
 
         $paginated = $query->orderBy('name')->paginate(50);
@@ -159,13 +171,15 @@ class PredefinedFilterService
         return $paginated;
     }
 
-    public function checkIfFilterExists(int $predefined_filter_id): bool {
+    public function checkIfFilterExists(int $predefined_filter_id): bool
+    {
         $filter = $this->getFilterById($predefined_filter_id, false);
-        if($filter !== null) {
+        if ($filter !== null) {
             return true;
         }
+
         return false;
-     }
+    }
 
     private function syncPermissions($currentPermissions, $newPermissions): array
     {

@@ -94,12 +94,12 @@ abstract class SnipePermissionsPolicy
 
     public function history(User $user, $item = null)
     {
-        return Gate::allows('view', $item) || $user->hasAccess('activity.view');
+        return Gate::allows('view', $item) || Gate::allows('activity.view');
     }
 
     public function journal(User $user, $item = null)
     {
-        return Gate::allows('view', $item) || $user->hasAccess('activity.view');
+        return Gate::allows('view', $item) || Gate::allows('activity.view');
     }
 
     public function files(User $user, $item = null)
@@ -130,6 +130,18 @@ abstract class SnipePermissionsPolicy
     public function create(User $user)
     {
         return $user->hasAccess($this->columnName().'.create');
+    }
+
+    /**
+     * Determine whether the user can clone the given instance to a new
+     * record. Composes view + create so a user can only pre-populate the
+     * create form from a source they already have read access to. Not a
+     * standalone permission, so admins configure it via the existing
+     * view + create toggles on each role.
+     */
+    public function clone(User $user, $item = null)
+    {
+        return $this->view($user, $item) && $this->create($user);
     }
 
     /**
@@ -165,6 +177,20 @@ abstract class SnipePermissionsPolicy
         }
 
         return $itemConditional && $user->hasAccess($this->columnName().'.delete');
+    }
+
+    /**
+     * Determine whether the user can restore a soft-deleted model.
+     *
+     * Restoring is a delete-tier action gated on `<resource>.delete`, while
+     * permitting soft-deleted instances (unlike `delete()`, which requires
+     * `empty($item->deleted_at)` so already-trashed rows are not marked
+     * deletable). Policy `before()` still enforces FMCS company access on
+     * model instances.
+     */
+    public function restore(User $user): bool
+    {
+        return $user->hasAccess($this->columnName().'.delete');
     }
 
     /**

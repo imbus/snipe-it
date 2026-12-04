@@ -99,7 +99,7 @@ class LicenseSeatUpdateTest extends TestCase
         $asset = Asset::factory()->create();
         $licenseSeat = LicenseSeat::factory()->assignedToAsset($asset)->create();
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'assigned_to' => null,
                 'asset_id' => null,
@@ -271,7 +271,7 @@ class LicenseSeatUpdateTest extends TestCase
             'unreassignable_seat' => false,
         ]);
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'asset_id' => null,
                 'notes' => 'Checking in the seat',
@@ -303,7 +303,7 @@ class LicenseSeatUpdateTest extends TestCase
             'unreassignable_seat' => false,
         ]);
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'assigned_to' => null,
                 'notes' => 'Checking in the seat',
@@ -330,7 +330,7 @@ class LicenseSeatUpdateTest extends TestCase
     {
         $licenseSeat = LicenseSeat::factory()->create(['asset_id' => 100000]);
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'asset_id' => null,
                 'assigned_to' => null,
@@ -360,7 +360,7 @@ class LicenseSeatUpdateTest extends TestCase
     {
         $licenseSeat = LicenseSeat::factory()->unreassignable()->create(['assigned_to' => 100000]);
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 // purposefully leaving asset_id off here
                 // because it is a realistic scenario.
@@ -393,7 +393,7 @@ class LicenseSeatUpdateTest extends TestCase
         $licenseSeat = LicenseSeat::factory()->assignedToAsset($asset)->create();
         $licenseSeat->asset->delete();
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'asset_id' => null,
                 'notes' => 'Checking in the seat',
@@ -422,7 +422,7 @@ class LicenseSeatUpdateTest extends TestCase
         $licenseSeat = LicenseSeat::factory()->unreassignable()->assignedToUser($user)->create();
         $licenseSeat->user->delete();
 
-        $this->actingAsForApi(User::factory()->checkoutLicenses()->create())
+        $this->actingAsForApi(User::factory()->checkoutLicenses()->checkinLicenses()->create())
             ->patchJson($this->route($licenseSeat), [
                 'assigned_to' => null,
                 'notes' => 'Checking in the seat',
@@ -527,6 +527,62 @@ class LicenseSeatUpdateTest extends TestCase
             ->patchJson($this->route($seatInB), ['assigned_to' => $target->id])
             ->assertOk()
             ->assertStatusMessageIs('success');
+    }
+
+    public function test_null_company_license_seat_can_be_assigned_to_companied_user_when_floater_is_on()
+    {
+        
+        $this->settings->enableFloaterMode();
+
+        $company = Company::factory()->create();
+        $license = License::factory()->create(['company_id' => null]);
+        $seat = LicenseSeat::factory()->create(['license_id' => $license->id, 'assigned_to' => null, 'asset_id' => null]);
+        $target = $company->users()->save(User::factory()->make());
+        $actor = User::factory()->superuser()->create();
+
+        $this->actingAsForApi($actor)
+            ->patchJson($this->route($seat), ['assigned_to' => $target->id])
+            ->assertOk()
+            ->assertStatusMessageIs('success');
+
+        $this->assertSame($target->id, (int) $seat->fresh()->assigned_to);
+    }
+
+    public function test_null_company_license_seat_can_be_assigned_to_companied_asset_when_floater_is_on()
+    {
+        $this->settings->enableFloaterMode();
+
+        $company = Company::factory()->create();
+        $license = License::factory()->create(['company_id' => null]);
+        $seat = LicenseSeat::factory()->create(['license_id' => $license->id, 'assigned_to' => null, 'asset_id' => null]);
+        $asset = Asset::factory()->create(['company_id' => $company->id]);
+        $actor = User::factory()->superuser()->create();
+
+        $this->actingAsForApi($actor)
+            ->patchJson($this->route($seat), ['asset_id' => $asset->id])
+            ->assertOk()
+            ->assertStatusMessageIs('success');
+
+        $this->assertSame($asset->id, (int) $seat->fresh()->asset_id);
+    }
+
+    public function test_null_company_license_seat_assignment_fails_when_floater_is_off()
+    {
+        $this->settings->enableMultipleFullCompanySupport();
+        $this->settings->disableFloaterMode();
+
+        $company = Company::factory()->create();
+        $license = License::factory()->create(['company_id' => null]);
+        $seat = LicenseSeat::factory()->create(['license_id' => $license->id, 'assigned_to' => null, 'asset_id' => null]);
+        $target = $company->users()->save(User::factory()->make());
+        $actor = User::factory()->superuser()->create();
+
+        $this->actingAsForApi($actor)
+            ->patchJson($this->route($seat), ['assigned_to' => $target->id])
+            ->assertOk()
+            ->assertStatusMessageIs('error');
+
+        $this->assertNull($seat->fresh()->assigned_to);
     }
 
     private function route(LicenseSeat $licenseSeat)

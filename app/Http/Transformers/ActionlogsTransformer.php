@@ -3,6 +3,7 @@
 namespace App\Http\Transformers;
 
 use App\Enums\ActionType;
+use App\Enums\FileStorage;
 use App\Helpers\Helper;
 use App\Helpers\StorageHelper;
 use App\Models\Actionlog;
@@ -10,6 +11,7 @@ use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\Company;
 use App\Models\CustomField;
+use App\Models\License;
 use App\Models\Location;
 use App\Models\Setting;
 use App\Models\Statuslabel;
@@ -54,16 +56,6 @@ class ActionlogsTransformer
     {
 
         $icon = $actionlog->present()->icon();
-
-        // File-type icon only wins for events that are inherently ABOUT
-        // a file (`uploaded`). Other events that happen to carry a
-        // receipt attachment (QuantityAdjust with an invoice PDF,
-        // checkouts with a signed acceptance form, etc.) keep their
-        // semantic icon so the history tab telegraphs what happened, not
-        // that a file was attached.
-        if ($actionlog->action_type === ActionType::Uploaded->value && $actionlog->filename != '') {
-            $icon = Helper::filetype_icon($actionlog->filename);
-        }
 
         static $custom_fields = false;
 
@@ -160,6 +152,13 @@ class ActionlogsTransformer
             $clean_meta = $this->changedInfo($clean_meta);
         }
 
+        // License::getSerialAttribute and Actionlog::getLogMetaAttribute
+        // apply the licenses.keys mask upstream, so the raw product key
+        // never reaches this layer when the viewer is not permitted.
+        $itemSerial = ($actionlog->item && $actionlog->item->serial)
+            ? e($actionlog->item->serial)
+            : null;
+
         $array = [
             'id' => (int) $actionlog->id,
             'icon' => $icon,
@@ -177,7 +176,13 @@ class ActionlogsTransformer
                 'id' => (int) $actionlog->item->id,
                 'name' => e($actionlog->item->display_name) ?? null,
                 'type' => e($actionlog->itemType()),
-                'serial' => e($actionlog->item->serial) ? e($actionlog->item->serial) : null,
+                'serial' => $itemSerial,
+                // Per-row view flag consumed by polymorphicItemFormatter
+                // to render the name as plain text when the caller
+                // cannot reach the show controller for this record.
+                // Without it, clicking through a scoped viewer's
+                // recent-activity row 403s on the target page.
+                'viewable' => Gate::allows('view', $actionlog->item),
             ] : null,
             'location' => ($actionlog->location) ? [
                 'id' => (int) $actionlog->location->id,
@@ -194,17 +199,26 @@ class ActionlogsTransformer
                 'name' => e($actionlog->adminuser->display_name) ?? null,
                 'first_name' => e($actionlog->adminuser->first_name),
                 'last_name' => e($actionlog->adminuser->last_name),
+                // Per-row view flag consumed by
+                // genericColumnObjLinkFormatter to render the actor
+                // as plain text when the caller cannot reach the
+                // user show page. Same reasoning as item.viewable /
+                // target.viewable above.
+                'viewable' => Gate::allows('view', $actionlog->adminuser),
             ] : null,
             'created_by' => ($actionlog->adminuser) ? [
                 'id' => (int) $actionlog->adminuser->id,
                 'name' => e($actionlog->adminuser->display_name),
                 'first_name' => e($actionlog->adminuser->first_name),
                 'last_name' => e($actionlog->adminuser->last_name),
+                'viewable' => Gate::allows('view', $actionlog->adminuser),
             ] : null,
             'target' => ($actionlog->target) ? [
                 'id' => (int) $actionlog->target->id,
                 'name' => e($actionlog->target->display_name) ?? null,
                 'type' => e($actionlog->targetType()),
+                // See item.viewable above for shape reasoning.
+                'viewable' => Gate::allows('view', $actionlog->target),
             ] : null,
             'quantity' => $this->getQuantity($actionlog),
             // action_logs.order_number was replaced by action_logs.order_item_id
@@ -216,8 +230,8 @@ class ActionlogsTransformer
                 ? e($actionlog->orderItem->order->order_number)
                 : null,
             'note' => ($actionlog->note) ? Helper::parseEscapedMarkedownInline($actionlog->note) : null,
-            'signature_file' => (($actionlog->accept_signature) && Storage::exists('private_uploads/signatures/'.$actionlog->accept_signature)) ? route('log.signature.view', ['filename' => $actionlog->accept_signature]) : null,
-            'log_meta' => ((isset($clean_meta)) && (is_array($clean_meta))) ? $clean_meta : null,
+            'signature_file' => (($actionlog->accept_signature) && Storage::exists(FileStorage::Signatures->privateStorageKey().$actionlog->accept_signature)) ? route('log.signature.view', ['filename' => $actionlog->accept_signature]) : null,
+            'log_meta' => $clean_meta ?? null,
             'remote_ip' => e($actionlog->remote_ip) ?? null,
             'user_agent' => e($actionlog->user_agent) ?? null,
             'action_source' => ($actionlog->action_source) ?? null,
@@ -363,6 +377,33 @@ class ActionlogsTransformer
             $clean_meta['companies']['new'] = $resolveCompanyNames($clean_meta['companies']['new']);
             $clean_meta[trans('general.companies')] = $clean_meta['companies'];
             unset($clean_meta['companies']);
+        }
+        if (array_key_exists('groups', $clean_meta)) {
+            // groups meta is a list of {id, name} snapshots taken at
+            // write time. The name is the load-bearing bit: it
+            // preserves what the group was called at the moment the
+            // change happened, so a later rename or delete doesn't
+            // rewrite history. clean_field() ran e(json_encode()) on
+            // the arrays, so we have to htmlspecialchars_decode the
+            // JSON string before json_decode can read the escaped
+            // quotes back. The companies handler above sidesteps this
+            // because its ids are plain integers with no quoted
+            // strings inside the JSON.
+            $renderGroupSnapshot = function ($rawValue): string {
+                $entries = json_decode(htmlspecialchars_decode((string) $rawValue, ENT_QUOTES), true);
+                if (empty($entries) || ! is_array($entries)) {
+                    return trans('general.unassigned');
+                }
+
+                return collect($entries)
+                    ->map(fn ($entry) => is_array($entry) && isset($entry['name']) ? e($entry['name']) : trans('general.deleted'))
+                    ->join(', ');
+            };
+
+            $clean_meta['groups']['old'] = $renderGroupSnapshot($clean_meta['groups']['old']);
+            $clean_meta['groups']['new'] = $renderGroupSnapshot($clean_meta['groups']['new']);
+            $clean_meta[trans('general.groups')] = $clean_meta['groups'];
+            unset($clean_meta['groups']);
         }
         if (array_key_exists('supplier_id', $clean_meta)) {
 
